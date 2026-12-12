@@ -8,17 +8,17 @@ async function sendemail(useremail,subject,message)
   port: 587,
   secure: false, // use STARTTLS (upgrade connection to TLS after connecting)
   auth: {
-    user: "zara3019iqbal@gmail.com",
-    pass: "vsxmmroyhbnwadkb",
-  },
+  user: process.env.EMAIL_USER,
+  pass: process.env.EMAIL_PASS,
+},
 });
 
 try {
   const info = await transporter.sendMail({
-    from: 'zara3019iqbal@gmail.com', // sender address
+    from: process.env.EMAIL_USER, // sender address
     to: useremail, // list of recipients
     subject: subject, // subject line
-    text: "Hello world?", // plain text body
+    text: message, // plain text body
     html: message, // HTML body
   });
 
