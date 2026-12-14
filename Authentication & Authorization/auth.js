@@ -1616,7 +1616,7 @@ router.patch(
 /* ================= DELETE MY ACCOUNT ================= */
 
 router.delete(
-  "/delete-profile",
+  "/me",
   auth(),
   deleteMeLimiter,
   validate(deleteMeSchema),
