@@ -19,7 +19,7 @@ var attendeeapis = require('./Attendee/attendee');
 server.use(express.json({ limit: "100kb" }));
 
 server.use(cors({
-    origin: process.env.CLIENT_URL || "http://localhost:3000",
+    origin: process.env.CLIENT_URL || "https://event-sphere-backend-mauve.vercel.app",
     credentials: true
 }));
 
