@@ -1250,6 +1250,7 @@ router.post("/refresh", async function (req, res) {
     var token = await startSession(user, res);
 
     return res.json({
+      Message: "Access token refreshed successfully.",
       Role: user.role,
       Status: user.status,
       Token: token,
