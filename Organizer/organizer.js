@@ -34,7 +34,9 @@ var db = mongoserver.db(process.env.DATABASE_NAME || "EventSphereManagement");
 var users = db.collection("users");
 var exhibitorReqs = db.collection("exhibitor_requests");
 var expos = db.collection("expos");
+var floors = db.collection("floors");
 var booths = db.collection("booths");
+var expoBoothAllocations = db.collection("expo_booth_allocations");
 var sessions = db.collection("expo_sessions");
 var registrations = db.collection("registrations");
 var bookmarks = db.collection("bookmarks");
@@ -51,6 +53,7 @@ var ready = (async function () {
   await expos.createIndex({ status: 1, startDate: -1 });
   await booths.createIndex({ expoId: 1, boothNumber: 1 }, { unique: true });   // no duplicate booth number in one expo
   await booths.createIndex({ exhibitorId: 1 });
+  await expoBoothAllocations.createIndex({ expoId: 1, boothId: 1 }, { unique: true });
   await sessions.createIndex({ expoId: 1, startTime: 1 });
   await sessions.createIndex({ expoId: 1, locationKey: 1, startTime: 1 });
   await exhibitorReqs.createIndex({ status: 1, createdAt: -1 });
@@ -283,39 +286,43 @@ router.get("/dashboard/summary", async function (req, res) {
 // Purpose  : Creates a new expo in 'draft' status.
 // Role     : Organizer / Admin (Bearer token)
 
+
 router.post("/create-expos", validate(createExpoSchema), async function (req, res) {
   try {
     var input = req.body;
     var now = new Date();
 
-    // Validate organizer ID
+    // Validate Organizer ID
     if (!req.user || !ObjectId.isValid(req.user.id)) {
       return res.status(401).json({
         Message: "Unauthorized or invalid organizer"
       });
     }
 
-    // Prepare Expo document
+    // Prepare Expo Document
     var doc = {
       title: input.title.trim(),
+
       description: input.description || "",
+
       theme: input.theme || "",
+
       location: input.location.trim(),
 
       startDate: new Date(input.startDate),
-      endDate: new Date(input.endDate),
 
-      floorPlan: input.floorPlan || DEFAULT_FLOOR_PLAN,
+      endDate: new Date(input.endDate),
 
       status: "draft",
 
       createdBy: new ObjectId(req.user.id),
 
       createdAt: now,
+
       updatedAt: now
     };
 
-    // Save Expo in database
+    // Save Expo in Database
     var result = await expos.insertOne(doc);
 
     doc._id = result.insertedId;
@@ -329,6 +336,7 @@ router.post("/create-expos", validate(createExpoSchema), async function (req, re
     return serverError(res, error);
   }
 });
+
 
 
 // ---------- List expos (?page=1&limit=20&status=published) ----------
@@ -377,20 +385,29 @@ router.get("/expo/:id", withExpo, async function (req, res) {
 // Purpose  : Edits expo fields; checks existing sessions and booths still fit the new dates / floor plan.
 // Role     : Organizer / Admin (Bearer token)
 
+
 router.put("/update-expo/:id", validate(updateExpoSchema), withExpo, async function (req, res) {
   try {
     var cur = req.expo;
     var d = defined(req.body);
 
+    // Check if at least one field is provided
     if (Object.keys(d).length === 0) {
       return res.status(400).json({
         Message: "At least one field is required to update"
       });
     }
 
-    var start = d.startDate ? new Date(d.startDate) : new Date(cur.startDate);
-    var end = d.endDate ? new Date(d.endDate) : new Date(cur.endDate);
+    // Prepare updated dates
+    var start = d.startDate
+      ? new Date(d.startDate)
+      : new Date(cur.startDate);
 
+    var end = d.endDate
+      ? new Date(d.endDate)
+      : new Date(cur.endDate);
+
+    // Validate Expo dates
     if (end <= start) {
       return res.status(400).json({
         Message: "endDate must be after startDate"
@@ -414,42 +431,13 @@ router.put("/update-expo/:id", validate(updateExpoSchema), withExpo, async funct
       }
     }
 
-    // Check existing booths
-    if (d.floorPlan) {
-      var tooBig = await booths.countDocuments({
-        expoId: cur._id,
-        $or: [
-          {
-            $expr: {
-              $gt: [
-                { $add: ["$x", "$width"] },
-                d.floorPlan.width
-              ]
-            }
-          },
-          {
-            $expr: {
-              $gt: [
-                { $add: ["$y", "$height"] },
-                d.floorPlan.height
-              ]
-            }
-          }
-        ]
-      });
-
-      if (tooBig > 0) {
-        return res.status(409).json({
-          Message: tooBig + " booth(s) do not fit in the new floor plan."
-        });
-      }
-    }
-
+    // Prepare update fields
     var set = Object.assign({}, d, {
       updatedAt: new Date(),
       updatedBy: new ObjectId(req.user.id)
     });
 
+    // Update Expo in database
     var updated = unwrap(
       await expos.findOneAndUpdate(
         { _id: cur._id },
@@ -467,6 +455,7 @@ router.put("/update-expo/:id", validate(updateExpoSchema), withExpo, async funct
     return serverError(res, error);
   }
 });
+
 
 // ---------- Delete expo (archive if it has data, otherwise delete) ----------
 // DELETE /organizer/expos/:id
@@ -528,6 +517,294 @@ router.delete("/delete-expo/:id", withExpo, async function (req, res) {
 });
 
 // ==========================================
+// FLOOR MANAGEMENT APIs
+// ==========================================
+
+router.post("/create-floor", async function (req, res) {
+  try {
+    var input = req.body;
+    var now = new Date();
+
+    // Validate Floor Name
+    if (!input.floorName || input.floorName.trim().length < 2) {
+      return res.status(400).json({
+        Message: "Floor name is required and must contain at least 2 characters"
+      });
+    }
+
+    if (input.floorName.trim().length > 100) {
+      return res.status(400).json({
+        Message: "Floor name cannot exceed 100 characters"
+      });
+    }
+
+    // Validate Organizer ID
+    if (!req.user || !ObjectId.isValid(req.user.id)) {
+      return res.status(401).json({
+        Message: "Unauthorized or invalid organizer"
+      });
+    }
+
+    // Prepare Floor Document
+    var doc = {
+      floorName: input.floorName.trim(),
+
+      description: input.description || "",
+
+      maxBooths: 30,
+
+      boothCount: 0,
+
+      createdBy: new ObjectId(req.user.id),
+
+      createdAt: now,
+
+      updatedAt: now
+    };
+
+    // Save Floor
+    var result = await floors.insertOne(doc);
+
+    doc._id = result.insertedId;
+
+    return res.status(201).json({
+      Message: "Floor created successfully",
+      Floor: doc
+    });
+
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
+
+router.get("/get-floors", async function (req, res) {
+  try {
+
+    // Validate Organizer ID
+    if (!req.user || !ObjectId.isValid(req.user.id)) {
+      return res.status(401).json({
+        Message: "Unauthorized or invalid organizer"
+      });
+    }
+
+    // Fetch Organizer Floors
+    var result = await floors.find({
+      createdBy: new ObjectId(req.user.id)
+    }).sort({ createdAt: -1 }).toArray();
+
+    return res.json({
+      Message: "Floors fetched successfully",
+      Total: result.length,
+      Floors: result
+    });
+
+  } catch (error) {
+    console.log("GET FLOORS ERROR:", error);
+    return serverError(res, error);
+  }
+});
+
+router.get("/get-floor/:id", async function (req, res) {
+  try {
+
+    // Validate Organizer ID
+    if (!req.user || !ObjectId.isValid(req.user.id)) {
+      return res.status(401).json({
+        Message: "Unauthorized or invalid organizer"
+      });
+    }
+
+    // Validate Floor ID
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({
+        Message: "Invalid floor ID"
+      });
+    }
+
+    // Fetch Specific Floor
+    var floor = await floors.findOne({
+      _id: new ObjectId(req.params.id),
+      createdBy: new ObjectId(req.user.id)
+    });
+
+    // Check Floor Exists
+    if (!floor) {
+      return res.status(404).json({
+        Message: "Floor not found"
+      });
+    }
+
+    return res.json({
+      Message: "Floor fetched successfully",
+      Floor: floor
+    });
+
+  } catch (error) {
+    console.log("GET SINGLE FLOOR ERROR:", error);
+    return serverError(res, error);
+  }
+});
+
+router.put("/update-floor/:id", async function (req, res) {
+  try {
+    var input = req.body;
+
+    // Validate Organizer ID
+    if (!req.user || !ObjectId.isValid(req.user.id)) {
+      return res.status(401).json({
+        Message: "Unauthorized or invalid organizer"
+      });
+    }
+
+    // Validate Floor ID
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({
+        Message: "Invalid floor ID"
+      });
+    }
+
+    // Find Existing Floor
+    var cur = await floors.findOne({
+      _id: new ObjectId(req.params.id),
+      createdBy: new ObjectId(req.user.id)
+    });
+
+    if (!cur) {
+      return res.status(404).json({
+        Message: "Floor not found"
+      });
+    }
+
+    // Validate Floor Name
+    if (!input.floorName || input.floorName.trim().length < 2) {
+      return res.status(400).json({
+        Message: "Floor name is required and must contain at least 2 characters"
+      });
+    }
+
+    if (input.floorName.trim().length > 100) {
+      return res.status(400).json({
+        Message: "Floor name cannot exceed 100 characters"
+      });
+    }
+
+    // Validate Booth Capacity
+    if (
+      input.maxBooths === undefined ||
+      !Number.isInteger(input.maxBooths) ||
+      input.maxBooths < 1 ||
+      input.maxBooths > 30
+    ) {
+      return res.status(400).json({
+        Message: "Maximum booth capacity must be between 1 and 30"
+      });
+    }
+
+    // Check Existing Booth Count
+    var totalBooths = await booths.countDocuments({
+      floorId: cur._id
+    });
+
+    if (input.maxBooths < totalBooths) {
+      return res.status(409).json({
+        Message: "Capacity cannot be less than existing booths",
+        ExistingBooths: totalBooths
+      });
+    }
+
+    // Prepare Updated Floor
+    var set = {
+      floorName: input.floorName.trim(),
+
+      description: input.description || "",
+
+      maxBooths: input.maxBooths,
+
+      updatedAt: new Date()
+    };
+
+    // Update Floor
+    await floors.updateOne(
+      { _id: cur._id },
+      { $set: set }
+    );
+
+    // Fetch Updated Floor
+    var updated = await floors.findOne({
+      _id: cur._id
+    });
+
+    return res.json({
+      Message: "Floor updated successfully",
+      Floor: updated
+    });
+
+  } catch (error) {
+    console.log("UPDATE FLOOR ERROR:", error);
+    return serverError(res, error);
+  }
+});
+
+
+router.delete("/delete-floor/:id", async function (req, res) {
+  try {
+
+    // Validate Organizer ID
+    if (!req.user || !ObjectId.isValid(req.user.id)) {
+      return res.status(401).json({
+        Message: "Unauthorized or invalid organizer"
+      });
+    }
+
+    // Validate Floor ID
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({
+        Message: "Invalid floor ID"
+      });
+    }
+
+    // Find Floor
+    var floor = await floors.findOne({
+      _id: new ObjectId(req.params.id),
+      createdBy: new ObjectId(req.user.id)
+    });
+
+    if (!floor) {
+      return res.status(404).json({
+        Message: "Floor not found"
+      });
+    }
+
+    // Check Existing Booths
+    var totalBooths = await booths.countDocuments({
+      floorId: floor._id
+    });
+
+    if (totalBooths > 0) {
+      return res.status(409).json({
+        Message: "Cannot delete floor. Please delete all booths first.",
+        TotalBooths: totalBooths
+      });
+    }
+
+    // Delete Floor
+    await floors.deleteOne({
+      _id: floor._id,
+      createdBy: new ObjectId(req.user.id)
+    });
+
+    return res.json({
+      Message: "Floor deleted successfully",
+      DeletedFloor: floor.floorName
+    });
+
+  } catch (error) {
+    console.log("DELETE FLOOR ERROR:", error);
+    return serverError(res, error);
+  }
+});
+
+// ==========================================
 // BOOTH MANAGEMENT APIs
 // ==========================================
 
@@ -552,41 +829,1403 @@ var boothView = function (b) {
 };
 
 // ---------- Create booth on the floor plan ----------
-// POST /organizer/expos/:id/booths
-// API Name : Create Booth
-// Purpose  : Adds a booth to the expo floor plan (checks size, overlap and booth limit).
-// Role     : Organizer / Admin (Bearer token)
-router.post("/expos/:id/booths", validate(createBoothSchema), withExpo, async function (req, res) {
-  try {
-    var input = req.body;
-    var count = await booths.countDocuments({ expoId: req.expo._id });
-    if (count >= MAX_BOOTHS_PER_EXPO) return res.status(409).json({ Message: "Booth limit reached for this expo" });
 
-    var problem = await checkBoothPlacement(req.expo, input, null);
-    if (problem) return res.status(problem.code).json({ Message: problem.msg });
 
-    var now = new Date();
-    var doc = {
-      expoId: req.expo._id,
-      boothNumber: input.boothNumber.toUpperCase(),
-      size: input.size,
-      price: input.price === undefined ? 0 : input.price,
-      notes: input.notes || "",
-      x: input.x, y: input.y, width: input.width, height: input.height,
-      exhibitorId: null,                                 // null = available
-      companyName: null,
-      createdAt: now,
-      updatedAt: now,
-    };
-    var r = await booths.insertOne(doc);
-    doc._id = r.insertedId;
-    
-    return res.status(201).json({ Message: "Booth created", Booth: boothView(doc) });
-  } catch (error) {
-    if (error && error.code === 11000) return res.status(409).json({ Message: "Booth number already exists in this expo" });
-    return serverError(res, error);
+router.post(
+  "/create-booth/:floorId",
+  auth("Organizer"),
+  async function (req, res) {
+    try {
+      var input = req.body;
+      var floorId = req.params.floorId;
+
+      // Validate Floor ID
+      if (!ObjectId.isValid(floorId)) {
+        return res.status(400).json({
+          Message: "Invalid Floor ID"
+        });
+      }
+
+      // Validate Booth Number
+      if (
+        !input.boothNumber ||
+        typeof input.boothNumber !== "string" ||
+        input.boothNumber.trim().length === 0
+      ) {
+        return res.status(400).json({
+          Message: "Booth number is required"
+        });
+      }
+
+      // Validate Booth Size
+      if (
+        !input.size ||
+        typeof input.size !== "string" ||
+        input.size.trim().length === 0
+      ) {
+        return res.status(400).json({
+          Message: "Booth size is required"
+        });
+      }
+
+      // Validate Price
+      var price = input.price === undefined ? 0 : input.price;
+
+      if (
+        typeof price !== "number" ||
+        !Number.isFinite(price) ||
+        price < 0
+      ) {
+        return res.status(400).json({
+          Message: "Price must be a valid non-negative number"
+        });
+      }
+
+      // Check Floor Exists
+      var floor = await floors.findOne({
+        _id: new ObjectId(floorId)
+      });
+
+      if (!floor) {
+        return res.status(404).json({
+          Message: "Floor not found"
+        });
+      }
+
+      // Check Booth Limit
+      var count = await booths.countDocuments({
+        floorId: floor._id
+      });
+
+      var maxBooths = floor.maxBooths || 30;
+
+      if (count >= maxBooths) {
+        return res.status(409).json({
+          Message: "Maximum booth limit reached for this floor"
+        });
+      }
+
+      // Check Duplicate Booth Number
+      var boothNumber = input.boothNumber.trim().toUpperCase();
+
+      var existingBooth = await booths.findOne({
+        floorId: floor._id,
+        boothNumber: boothNumber
+      });
+
+      if (existingBooth) {
+        return res.status(409).json({
+          Message: "Booth number already exists in this floor"
+        });
+      }
+
+      // Create Booth
+      var now = new Date();
+
+      var doc = {
+        floorId: floor._id,
+        boothNumber: boothNumber,
+        size: input.size.trim(),
+        price: price,
+        notes: input.notes || "",
+        exhibitorId: null,
+        companyName: null,
+        createdBy: new ObjectId(req.user.id),
+        createdAt: now,
+        updatedAt: now
+      };
+
+      var result = await booths.insertOne(doc);
+
+      doc._id = result.insertedId;
+
+      // Update Floor Booth Count
+      await floors.updateOne(
+        { _id: floor._id },
+        {
+          $inc: { boothCount: 1 },
+          $set: { updatedAt: now }
+        }
+      );
+
+      return res.status(201).json({
+        Message: "Booth created successfully",
+        Booth: boothView(doc)
+      });
+
+    } catch (error) {
+      if (error && error.code === 11000) {
+        return res.status(409).json({
+          Message: "Booth number already exists in this floor"
+        });
+      }
+
+      return serverError(res, error);
+    }
   }
-});
+);
+
+
+router.post(
+  "/create-multiple-booths/:floorId",
+  auth("Organizer"),
+  async function (req, res) {
+    try {
+      var floorId = req.params.floorId;
+      var input = req.body;
+
+      // Validate Floor ID
+      if (!ObjectId.isValid(floorId)) {
+        return res.status(400).json({
+          Message: "Invalid Floor ID"
+        });
+      }
+
+      // Validate Booths Array
+      if (!Array.isArray(input.booths) || input.booths.length === 0) {
+        return res.status(400).json({
+          Message: "Please provide at least one booth"
+        });
+      }
+
+      if (input.booths.length > 30) {
+        return res.status(400).json({
+          Message: "Maximum 30 booths can be submitted at once"
+        });
+      }
+
+      // Check Floor
+      var floor = await floors.findOne({
+        _id: new ObjectId(floorId)
+      });
+
+      if (!floor) {
+        return res.status(404).json({
+          Message: "Floor not found"
+        });
+      }
+
+      // Check Existing Booth Count
+      var count = await booths.countDocuments({
+        floorId: floor._id
+      });
+
+      if (count + input.booths.length > (floor.maxBooths || 30)) {
+        return res.status(409).json({
+          Message: "Floor booth limit exceeded",
+          RemainingBooths: (floor.maxBooths || 30) - count
+        });
+      }
+
+      // Validate and Prepare Booths
+      var boothNumbers = [];
+      var documents = [];
+      var now = new Date();
+
+      for (var i = 0; i < input.booths.length; i++) {
+        var b = input.booths[i];
+
+        if (
+          !b.boothNumber ||
+          typeof b.boothNumber !== "string" ||
+          !b.boothNumber.trim()
+        ) {
+          return res.status(400).json({
+            Message: "Invalid booth number at index " + i
+          });
+        }
+
+        if (
+          !b.size ||
+          typeof b.size !== "string" ||
+          !b.size.trim()
+        ) {
+          return res.status(400).json({
+            Message: "Invalid booth size at index " + i
+          });
+        }
+
+        var number = b.boothNumber.trim().toUpperCase();
+
+        if (boothNumbers.indexOf(number) !== -1) {
+          return res.status(409).json({
+            Message: "Duplicate booth number in request: " + number
+          });
+        }
+
+        boothNumbers.push(number);
+
+        var price = b.price === undefined ? 0 : b.price;
+
+        if (
+          typeof price !== "number" ||
+          !Number.isFinite(price) ||
+          price < 0
+        ) {
+          return res.status(400).json({
+            Message: "Invalid price for booth " + number
+          });
+        }
+
+        documents.push({
+          floorId: floor._id,
+          boothNumber: number,
+          size: b.size.trim(),
+          price: price,
+          notes: b.notes || "",
+          exhibitorId: null,
+          companyName: null,
+          createdBy: new ObjectId(req.user.id),
+          createdAt: now,
+          updatedAt: now
+        });
+      }
+
+      // Check Existing Booth Numbers
+      var existing = await booths.find({
+        floorId: floor._id,
+        boothNumber: { $in: boothNumbers }
+      }).toArray();
+
+      if (existing.length > 0) {
+        return res.status(409).json({
+          Message: "Some booth numbers already exist",
+          ExistingBooths: existing.map(function (b) {
+            return b.boothNumber;
+          })
+        });
+      }
+
+      // Insert All Booths
+      var result = await booths.insertMany(documents);
+
+      // Update Floor Count
+      await floors.updateOne(
+        { _id: floor._id },
+        {
+          $inc: { boothCount: result.insertedCount },
+          $set: { updatedAt: now }
+        }
+      );
+
+      return res.status(201).json({
+        Message: "Booths created successfully",
+        TotalCreated: result.insertedCount,
+        Booths: documents.map(boothView)
+      });
+
+    } catch (error) {
+      if (error && error.code === 11000) {
+        return res.status(409).json({
+          Message: "One or more booth numbers already exist"
+        });
+      }
+
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.get(
+  "/get-all-booths",
+  auth("Organizer"),
+  async function (req, res) {
+    try {
+
+      // Fetch All Booths
+      var boothRecords = await booths.find({})
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      // Fetch Floor Details for Each Booth
+      var boothList = await Promise.all(
+        boothRecords.map(async function (booth) {
+
+          var floor = await floors.findOne(
+            { _id: booth.floorId },
+            { projection: { floorName: 1 } }
+          );
+
+          return Object.assign(
+            {},
+            boothView(booth),
+            {
+              floorName: floor ? floor.floorName : "Unknown Floor"
+            }
+          );
+        })
+      );
+
+      return res.status(200).json({
+        Message: "All booths fetched successfully",
+        TotalBooths: boothList.length,
+        Booths: boothList
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.get(
+  "/get-booths/:floorId",
+  auth("Organizer"),
+  async function (req, res) {
+    try {
+      var floorId = req.params.floorId;
+
+      // Validate Floor ID
+      if (!ObjectId.isValid(floorId)) {
+        return res.status(400).json({
+          Message: "Invalid Floor ID"
+        });
+      }
+
+      // Check Floor Exists
+      var floor = await floors.findOne({
+        _id: new ObjectId(floorId)
+      });
+
+      if (!floor) {
+        return res.status(404).json({
+          Message: "Floor not found"
+        });
+      }
+
+      // Fetch All Booths of Selected Floor
+      var boothRecords = await booths.find({
+        floorId: floor._id
+      })
+      .sort({ boothNumber: 1 })
+      .toArray();
+
+      // Prepare Booth Response
+      var boothList = boothRecords.map(function (booth) {
+        return boothView(booth);
+      });
+
+      return res.status(200).json({
+        Message: "Booths fetched successfully",
+        Floor: {
+          _id: floor._id,
+          floorName: floor.floorName,
+          maxBooths: floor.maxBooths,
+          boothCount: boothRecords.length
+        },
+        TotalBooths: boothList.length,
+        Booths: boothList
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.get(
+  "/get-booth/:floorId/:boothId",
+  auth("Organizer"),
+  async function (req, res) {
+    try {
+      var floorId = req.params.floorId;
+      var boothId = req.params.boothId;
+
+      // Validate IDs
+      if (
+        !ObjectId.isValid(floorId) ||
+        !ObjectId.isValid(boothId)
+      ) {
+        return res.status(400).json({
+          Message: "Invalid Floor ID or Booth ID"
+        });
+      }
+
+      // Check Floor
+      var floor = await floors.findOne({
+        _id: new ObjectId(floorId)
+      });
+
+      if (!floor) {
+        return res.status(404).json({
+          Message: "Floor not found"
+        });
+      }
+
+      // Find Specific Booth
+      var booth = await booths.findOne({
+        _id: new ObjectId(boothId),
+        floorId: floor._id
+      });
+
+      if (!booth) {
+        return res.status(404).json({
+          Message: "Booth not found in this floor"
+        });
+      }
+
+      return res.status(200).json({
+        Message: "Booth fetched successfully",
+        Floor: {
+          _id: floor._id,
+          floorName: floor.floorName
+        },
+        Booth: boothView(booth)
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.put(
+  "/update-booth/:floorId/:boothId",
+  auth("Organizer"),
+  async function (req, res) {
+    try {
+      var floorId = req.params.floorId;
+      var boothId = req.params.boothId;
+      var input = req.body;
+
+      // Validate IDs
+      if (
+        !ObjectId.isValid(floorId) ||
+        !ObjectId.isValid(boothId)
+      ) {
+        return res.status(400).json({
+          Message: "Invalid Floor ID or Booth ID"
+        });
+      }
+
+      // Validate Booth Number
+      if (
+        !input.boothNumber ||
+        typeof input.boothNumber !== "string" ||
+        !input.boothNumber.trim()
+      ) {
+        return res.status(400).json({
+          Message: "Booth number is required"
+        });
+      }
+
+      // Validate Booth Size
+      if (
+        !input.size ||
+        typeof input.size !== "string" ||
+        !input.size.trim()
+      ) {
+        return res.status(400).json({
+          Message: "Booth size is required"
+        });
+      }
+
+      // Validate Price
+      if (
+        typeof input.price !== "number" ||
+        !Number.isFinite(input.price) ||
+        input.price < 0
+      ) {
+        return res.status(400).json({
+          Message: "Price must be a valid non-negative number"
+        });
+      }
+
+      // Check Floor
+      var floor = await floors.findOne({
+        _id: new ObjectId(floorId)
+      });
+
+      if (!floor) {
+        return res.status(404).json({
+          Message: "Floor not found"
+        });
+      }
+
+      // Check Booth
+      var booth = await booths.findOne({
+        _id: new ObjectId(boothId),
+        floorId: floor._id
+      });
+
+      if (!booth) {
+        return res.status(404).json({
+          Message: "Booth not found in this floor"
+        });
+      }
+
+      var boothNumber = input.boothNumber.trim().toUpperCase();
+
+      // Check Duplicate Booth Number
+      var existingBooth = await booths.findOne({
+        floorId: floor._id,
+        boothNumber: boothNumber,
+        _id: { $ne: booth._id }
+      });
+
+      if (existingBooth) {
+        return res.status(409).json({
+          Message: "Booth number already exists in this floor"
+        });
+      }
+
+      var now = new Date();
+
+      // Update Booth
+      await booths.updateOne(
+        { _id: booth._id },
+        {
+          $set: {
+            boothNumber: boothNumber,
+            size: input.size.trim(),
+            price: input.price,
+            notes: input.notes || "",
+            updatedAt: now
+          }
+        }
+      );
+
+      // Fetch Updated Booth
+      var updatedBooth = await booths.findOne({
+        _id: booth._id
+      });
+
+      return res.status(200).json({
+        Message: "Booth updated successfully",
+        Booth: boothView(updatedBooth)
+      });
+
+    } catch (error) {
+      if (error && error.code === 11000) {
+        return res.status(409).json({
+          Message: "Booth number already exists in this floor"
+        });
+      }
+
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.delete(
+  "/delete-booth/:floorId/:boothId",
+  auth("Organizer"),
+  async function (req, res) {
+    try {
+      var floorId = req.params.floorId;
+      var boothId = req.params.boothId;
+
+      // Validate IDs
+      if (
+        !ObjectId.isValid(floorId) ||
+        !ObjectId.isValid(boothId)
+      ) {
+        return res.status(400).json({
+          Message: "Invalid Floor ID or Booth ID"
+        });
+      }
+
+      // Find Floor
+      var floor = await floors.findOne({
+        _id: new ObjectId(floorId)
+      });
+
+      if (!floor) {
+        return res.status(404).json({
+          Message: "Floor not found"
+        });
+      }
+
+      // Find Booth inside this Floor
+      var booth = await booths.findOne({
+        _id: new ObjectId(boothId),
+        floorId: floor._id
+      });
+
+      if (!booth) {
+        return res.status(404).json({
+          Message: "Booth not found in this floor"
+        });
+      }
+
+      // Prevent deletion if Booth is assigned
+      if (booth.exhibitorId) {
+        return res.status(409).json({
+          Message: "Assigned booth cannot be deleted"
+        });
+      }
+
+      // Delete Booth
+      var result = await booths.deleteOne({
+        _id: booth._id,
+        floorId: floor._id
+      });
+
+      if (result.deletedCount === 0) {
+        return res.status(404).json({
+          Message: "Booth could not be deleted"
+        });
+      }
+
+      // Decrease Floor booth count
+      await floors.updateOne(
+        { _id: floor._id },
+        {
+          $inc: { boothCount: -1 },
+          $set: { updatedAt: new Date() }
+        }
+      );
+
+      return res.status(200).json({
+        Message: "Booth deleted successfully",
+        DeletedBooth: {
+          _id: booth._id,
+          boothNumber: booth.boothNumber,
+          floorId: booth.floorId
+        }
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
+
+// ==========================================
+// BOOTH ALLOCATION MANAGEMENT APIs
+// ==========================================
+
+router.post(
+  "/allocate-booth/:expoId/:boothId",
+  async function (req, res) {
+    try {
+      var expoId = req.params.expoId;
+      var boothId = req.params.boothId;
+
+      // Validate IDs
+      if (
+        !ObjectId.isValid(expoId) ||
+        !ObjectId.isValid(boothId)
+      ) {
+        return res.status(400).json({
+          Message: "Invalid Expo ID or Booth ID"
+        });
+      }
+
+      // Find Expo
+      var expo = await expos.findOne({
+        _id: new ObjectId(expoId)
+      });
+
+      if (!expo) {
+        return res.status(404).json({
+          Message: "Expo not found"
+        });
+      }
+
+      // Find Floor Booth
+      var booth = await booths.findOne({
+        _id: new ObjectId(boothId)
+      });
+
+      if (!booth) {
+        return res.status(404).json({
+          Message: "Booth not found"
+        });
+      }
+
+      // Check if already allocated to this Expo
+      var existingAllocation = await expoBoothAllocations.findOne({
+        expoId: expo._id,
+        boothId: booth._id
+      });
+
+      if (existingAllocation) {
+        return res.status(409).json({
+          Message: "This booth is already allocated to this Expo"
+        });
+      }
+
+      // Check allocations of this booth in other Expos
+      var previousAllocations = await expoBoothAllocations.find({
+        boothId: booth._id
+      }).toArray();
+
+      for (var i = 0; i < previousAllocations.length; i++) {
+        var otherExpo = await expos.findOne({
+          _id: previousAllocations[i].expoId
+        });
+
+        if (!otherExpo) {
+          continue;
+        }
+
+        var currentStart = new Date(expo.startDate);
+        var currentEnd = new Date(expo.endDate);
+
+        var otherStart = new Date(otherExpo.startDate);
+        var otherEnd = new Date(otherExpo.endDate);
+
+        // Check overlapping Expo dates
+        if (
+          currentStart <= otherEnd &&
+          currentEnd >= otherStart
+        ) {
+          return res.status(409).json({
+            Message: "This booth is already allocated to another Expo with overlapping dates",
+            ConflictingExpo: otherExpo.title
+          });
+        }
+      }
+
+      // Create Allocation
+      var now = new Date();
+
+      var allocation = {
+        expoId: expo._id,
+        boothId: booth._id,
+        floorId: booth.floorId,
+
+        boothNumber: booth.boothNumber,
+
+        exhibitorId: null,
+        companyName: null,
+
+        status: "Available",
+
+        allocatedBy: new ObjectId(req.user.id),
+
+        allocatedAt: now,
+        createdAt: now,
+        updatedAt: now
+      };
+
+      var result = await expoBoothAllocations.insertOne(
+        allocation
+      );
+
+      allocation._id = result.insertedId;
+
+      return res.status(201).json({
+        Message: "Booth allocated to Expo successfully",
+        Allocation: allocation
+      });
+
+    } catch (error) {
+      if (error && error.code === 11000) {
+        return res.status(409).json({
+          Message: "This booth is already allocated to this Expo"
+        });
+      }
+
+      return serverError(res, error);
+    }
+  }
+);
+
+// Purpose: Allocate multiple Floor-based booths to one Expo.
+
+router.post(
+  "/allocate-multiple-booths/:expoId",
+  async function (req, res) {
+    try {
+      var expoId = req.params.expoId;
+      var input = req.body;
+
+      // 1. Validate Expo ID
+      if (!ObjectId.isValid(expoId)) {
+        return res.status(400).json({
+          Message: "Invalid Expo ID"
+        });
+      }
+
+      // 2. Validate Booth IDs Array
+      if (
+        !Array.isArray(input.boothIds) ||
+        input.boothIds.length === 0
+      ) {
+        return res.status(400).json({
+          Message: "Please provide at least one Booth ID"
+        });
+      }
+
+      if (input.boothIds.length > 500) {
+        return res.status(400).json({
+          Message: "Maximum 500 booths can be allocated at once"
+        });
+      }
+
+      // 3. Validate every Booth ID
+      for (var i = 0; i < input.boothIds.length; i++) {
+        if (!ObjectId.isValid(input.boothIds[i])) {
+          return res.status(400).json({
+            Message: "Invalid Booth ID at index " + i
+          });
+        }
+      }
+
+      // 4. Convert IDs into ObjectIds
+      var boothIds = input.boothIds.map(function (id) {
+        return new ObjectId(id);
+      });
+
+      // 5. Check Duplicate IDs in Request
+      var uniqueIds = [
+        ...new Set(boothIds.map(function (id) {
+          return id.toString();
+        }))
+      ];
+
+      if (uniqueIds.length !== boothIds.length) {
+        return res.status(409).json({
+          Message: "Duplicate Booth IDs are not allowed"
+        });
+      }
+
+      // 6. Find Expo
+      var expo = await expos.findOne({
+        _id: new ObjectId(expoId)
+      });
+
+      if (!expo) {
+        return res.status(404).json({
+          Message: "Expo not found"
+        });
+      }
+
+      // 7. Validate Expo Dates
+      var expoStart = new Date(expo.startDate);
+      var expoEnd = new Date(expo.endDate);
+
+      if (
+        isNaN(expoStart.getTime()) ||
+        isNaN(expoEnd.getTime()) ||
+        expoEnd <= expoStart
+      ) {
+        return res.status(400).json({
+          Message: "Expo dates are invalid"
+        });
+      }
+
+      // 8. Find All Selected Booths
+      var selectedBooths = await booths.find({
+        _id: { $in: boothIds }
+      }).toArray();
+
+      if (selectedBooths.length !== boothIds.length) {
+        return res.status(404).json({
+          Message: "One or more Booths were not found",
+          FoundBooths: selectedBooths.length,
+          RequestedBooths: boothIds.length
+        });
+      }
+
+      // 9. Check if any Booth is already assigned
+      var assignedBooths = selectedBooths.filter(function (booth) {
+        return booth.exhibitorId;
+      });
+
+      if (assignedBooths.length > 0) {
+        return res.status(409).json({
+          Message: "Some booths are already assigned to exhibitors",
+          BoothNumbers: assignedBooths.map(function (b) {
+            return b.boothNumber;
+          })
+        });
+      }
+
+      // 10. Check Existing Allocations for These Booths
+      var existingAllocations = await expoBoothAllocations.find({
+        boothId: { $in: boothIds }
+      }).toArray();
+
+      var conflicts = [];
+
+      for (var j = 0; j < existingAllocations.length; j++) {
+        var allocation = existingAllocations[j];
+
+        // Same Expo: already allocated
+        if (allocation.expoId.toString() === expo._id.toString()) {
+          conflicts.push({
+            boothNumber: allocation.boothNumber,
+            Reason: "Already allocated to this Expo"
+          });
+
+          continue;
+        }
+
+        // Check other Expo dates
+        var otherExpo = await expos.findOne({
+          _id: allocation.expoId
+        });
+
+        if (!otherExpo) {
+          continue;
+        }
+
+        var otherStart = new Date(otherExpo.startDate);
+        var otherEnd = new Date(otherExpo.endDate);
+
+        // Date overlap check
+        if (
+          expoStart <= otherEnd &&
+          expoEnd >= otherStart
+        ) {
+          conflicts.push({
+            boothNumber: allocation.boothNumber,
+            Reason: "Already allocated to another Expo with overlapping dates"
+          });
+        }
+      }
+
+      // 11. Stop if Any Conflict Exists
+      if (conflicts.length > 0) {
+        return res.status(409).json({
+          Message: "Booth allocation failed due to conflicts",
+          Conflicts: conflicts
+        });
+      }
+
+      // 12. Prepare Allocation Documents
+      var now = new Date();
+
+      var allocationDocuments = selectedBooths.map(function (booth) {
+        return {
+          expoId: expo._id,
+          boothId: booth._id,
+          floorId: booth.floorId,
+          boothNumber: booth.boothNumber,
+          exhibitorId: null,
+          companyName: null,
+          status: "Available",
+          allocatedBy: new ObjectId(req.user.id),
+          allocatedAt: now,
+          createdAt: now,
+          updatedAt: now
+        };
+      });
+
+      // 13. Insert All Allocations
+      await expoBoothAllocations.insertMany(
+        allocationDocuments,
+        { ordered: true }
+      );
+
+      // 14. Success Response
+      return res.status(201).json({
+        Message: "Multiple booths allocated successfully",
+        Expo: {
+          ExpoID: expo._id,
+          Title: expo.title,
+          StartDate: expo.startDate,
+          EndDate: expo.endDate
+        },
+        TotalAllocated: allocationDocuments.length,
+        AllocatedBooths: allocationDocuments
+      });
+
+    } catch (error) {
+      if (error && error.code === 11000) {
+        return res.status(409).json({
+          Message: "One or more booths have already been allocated"
+        });
+      }
+
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.get(
+  "/get-all-allocated-booths",
+  async function (req, res) {
+    try {
+
+      // Fetch All Allocations
+      var allocations = await expoBoothAllocations.find({})
+        .sort({ allocatedAt: -1 })
+        .toArray();
+
+      // Fetch Related Expo, Booth and Floor Details
+      var allocatedBooths = await Promise.all(
+        allocations.map(async function (allocation) {
+
+          var expo = await expos.findOne({
+            _id: allocation.expoId
+          });
+
+          var booth = await booths.findOne({
+            _id: allocation.boothId
+          });
+
+          var floor = await floors.findOne({
+            _id: allocation.floorId
+          });
+
+          return Object.assign({}, allocation, {
+            expoTitle: expo ? expo.title : "Unknown Expo",
+            boothDetails: booth ? boothView(booth) : null,
+            floorName: floor ? floor.floorName : "Unknown Floor"
+          });
+
+        })
+      );
+
+      return res.status(200).json({
+        Message: "All allocated booths fetched successfully",
+        TotalAllocatedBooths: allocatedBooths.length,
+        AllocatedBooths: allocatedBooths
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
+
+router.get(
+  "/get-allocated-booths/:expoId",
+  async function (req, res) {
+    try {
+      var expoId = req.params.expoId;
+
+      // Validate Expo ID
+      if (!ObjectId.isValid(expoId)) {
+        return res.status(400).json({
+          Message: "Invalid Expo ID"
+        });
+      }
+
+      // Check Expo Exists
+      var expo = await expos.findOne({
+        _id: new ObjectId(expoId)
+      });
+
+      if (!expo) {
+        return res.status(404).json({
+          Message: "Expo not found"
+        });
+      }
+
+      // Fetch Allocated Booths
+      var allocations = await expoBoothAllocations.find({
+        expoId: expo._id
+      }).sort({ allocatedAt: -1 }).toArray();
+
+      // Fetch Booth and Floor Details
+      var allocatedBooths = await Promise.all(
+        allocations.map(async function (allocation) {
+
+          var booth = await booths.findOne({
+            _id: allocation.boothId
+          });
+
+          var floor = await floors.findOne({
+            _id: allocation.floorId
+          });
+
+          return Object.assign({}, allocation, {
+            boothDetails: booth ? boothView(booth) : null,
+            floorName: floor ? floor.floorName : "Unknown Floor"
+          });
+        })
+      );
+
+      return res.status(200).json({
+        Message: "Allocated booths fetched successfully",
+        Expo: {
+          _id: expo._id,
+          title: expo.title
+        },
+        TotalAllocatedBooths: allocatedBooths.length,
+        AllocatedBooths: allocatedBooths
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.get(
+  "/get-allocated-booth/:expoId/:boothId",
+  async function (req, res) {
+    try {
+
+      var expoId = req.params.expoId;
+      var boothId = req.params.boothId;
+
+      // Validate IDs
+      if (
+        !ObjectId.isValid(expoId) ||
+        !ObjectId.isValid(boothId)
+      ) {
+        return res.status(400).json({
+          Message: "Invalid Expo ID or Booth ID"
+        });
+      }
+
+      // Check Expo
+      var expo = await expos.findOne({
+        _id: new ObjectId(expoId)
+      });
+
+      if (!expo) {
+        return res.status(404).json({
+          Message: "Expo not found"
+        });
+      }
+
+      // Find Allocation
+      var allocation = await expoBoothAllocations.findOne({
+        expoId: expo._id,
+        boothId: new ObjectId(boothId)
+      });
+
+      if (!allocation) {
+        return res.status(404).json({
+          Message: "This booth is not allocated to this Expo"
+        });
+      }
+
+      // Fetch Booth Details
+      var booth = await booths.findOne({
+        _id: allocation.boothId
+      });
+
+      // Fetch Floor Details
+      var floor = await floors.findOne({
+        _id: allocation.floorId
+      });
+
+      return res.status(200).json({
+        Message: "Allocated booth fetched successfully",
+
+        Expo: {
+          _id: expo._id,
+          title: expo.title
+        },
+
+        Allocation: allocation,
+
+        Booth: booth ? boothView(booth) : null,
+
+        Floor: floor ? {
+          _id: floor._id,
+          floorName: floor.floorName
+        } : null
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.put(
+  "/update-allocated-booth/:expoId/:boothId",
+  async function (req, res) {
+    try {
+
+      var expoId = req.params.expoId;
+      var boothId = req.params.boothId;
+
+      // Validate IDs
+      if (
+        !ObjectId.isValid(expoId) ||
+        !ObjectId.isValid(boothId)
+      ) {
+        return res.status(400).json({
+          Message: "Invalid Expo ID or Booth ID"
+        });
+      }
+
+      // Validate Input
+      var status = req.body.status;
+      var notes = req.body.notes;
+
+      if (
+        status === undefined &&
+        notes === undefined
+      ) {
+        return res.status(400).json({
+          Message: "At least one allocation field is required"
+        });
+      }
+
+      // Allowed Status Values
+      var allowedStatuses = [
+        "Available",
+        "Assigned"
+      ];
+
+      if (
+        status !== undefined &&
+        allowedStatuses.indexOf(status) === -1
+      ) {
+        return res.status(400).json({
+          Message: "Invalid allocation status"
+        });
+      }
+
+      // Check Expo
+      var expo = await expos.findOne({
+        _id: new ObjectId(expoId)
+      });
+
+      if (!expo) {
+        return res.status(404).json({
+          Message: "Expo not found"
+        });
+      }
+
+      // Check Allocation
+      var allocation = await expoBoothAllocations.findOne({
+        expoId: expo._id,
+        boothId: new ObjectId(boothId)
+      });
+
+      if (!allocation) {
+        return res.status(404).json({
+          Message: "Booth is not allocated to this Expo"
+        });
+      }
+
+      // Prevent Manual Status Change
+      if (
+        status !== undefined &&
+        status !== allocation.status
+      ) {
+        return res.status(400).json({
+          Message: "Allocation status is managed through exhibitor booking approval"
+        });
+      }
+
+      // Prepare Update
+      var updateData = {
+        updatedAt: new Date()
+      };
+
+      if (notes !== undefined) {
+        updateData.notes = notes;
+      }
+
+      // Update Allocation
+      var result = await expoBoothAllocations.findOneAndUpdate(
+        {
+          _id: allocation._id
+        },
+        {
+          $set: updateData
+        },
+        {
+          returnDocument: "after"
+        }
+      );
+
+      var updatedAllocation =
+        result && result.value
+          ? result.value
+          : result;
+
+      return res.status(200).json({
+        Message: "Booth allocation updated successfully",
+        Allocation: updatedAllocation
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.delete(
+  "/delete-allocated-booth/:expoId/:boothId",
+  async function (req, res) {
+    try {
+
+      var expoId = req.params.expoId;
+      var boothId = req.params.boothId;
+
+      // Validate IDs
+      if (
+        !ObjectId.isValid(expoId) ||
+        !ObjectId.isValid(boothId)
+      ) {
+        return res.status(400).json({
+          Message: "Invalid Expo ID or Booth ID"
+        });
+      }
+
+      // Check Expo
+      var expo = await expos.findOne({
+        _id: new ObjectId(expoId)
+      });
+
+      if (!expo) {
+        return res.status(404).json({
+          Message: "Expo not found"
+        });
+      }
+
+      // Find Allocation
+      var allocation = await expoBoothAllocations.findOne({
+        expoId: expo._id,
+        boothId: new ObjectId(boothId)
+      });
+
+      if (!allocation) {
+        return res.status(404).json({
+          Message: "Booth is not allocated to this Expo"
+        });
+      }
+
+      // Prevent deletion if booth is assigned
+      if (
+        allocation.status === "Assigned" ||
+        allocation.exhibitorId
+      ) {
+        return res.status(409).json({
+          Message: "Assigned booth cannot be removed. Remove exhibitor assignment first."
+        });
+      }
+
+      // Check Original Booth Assignment
+      var booth = await booths.findOne({
+        _id: allocation.boothId
+      });
+
+      if (booth && booth.exhibitorId) {
+        return res.status(409).json({
+          Message: "Booth is currently assigned to an exhibitor"
+        });
+      }
+
+      // Delete Allocation Only
+      await expoBoothAllocations.deleteOne({
+        _id: allocation._id
+      });
+
+      return res.status(200).json({
+        Message: "Booth allocation removed successfully",
+        RemovedAllocation: allocation,
+        Note: "Original booth remains available in its floor."
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
 
 // ---------- List booths of an expo (the floor plan) ----------
 // GET /organizer/expos/:id/booths
