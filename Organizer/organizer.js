@@ -16,8 +16,14 @@ var { MongoClient, ObjectId } = require("mongodb");
 var { auth } = require("../Authentication & Authorization/auth");
 var path = require("path");
 var sendemail = require("../Services/emailservice");
+var multer = require("multer");
+var cloudinary = require("cloudinary").v2;
 require("dotenv").config();
-
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+  api_key: process.env.CLOUDINARY_API_KEY,
+  api_secret: process.env.CLOUDINARY_API_SECRET
+});
 var router = express.Router();
 
 /* ================= CONFIG ================= */
@@ -46,7 +52,57 @@ var feedback = db.collection("feedback");
 var supportRequests = db.collection("support_requests");
 var expoApps = db.collection("expo_applications");
 var refreshTokens = db.collection("refresh_tokens");   // used by block / delete user (moved from auth.js)
-var otps = db.collection("otps");                       // used by delete user (moved from auth.js)
+var otps = db.collection("otps");             
+
+var upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 5 * 1024 * 1024
+  },
+  fileFilter: function (req, file, cb) {
+    var allowedTypes = ["image/jpeg", "image/png", "image/webp"];
+
+    if (!allowedTypes.includes(file.mimetype)) {
+      return cb(new Error("Only JPG, PNG and WEBP images are allowed"));
+    }
+
+    cb(null, true);
+  }
+});
+
+// Handle Multer errors
+function uploadExpoImage(req, res, next) {
+  upload.single("image")(req, res, function (error) {
+    if (error) {
+      return res.status(400).json({
+        Message: error.message
+      });
+    }
+
+    console.log("BODY:", req.body);
+    console.log("FILE:", req.file);
+
+    next();
+  });
+}
+
+// Upload image to Cloudinary
+function uploadToCloudinary(file) {
+  return new Promise(function (resolve, reject) {
+    var uploadStream = cloudinary.uploader.upload_stream(
+      {
+        folder: "eventsphere/expos",
+        resource_type: "image"
+      },
+      function (error, result) {
+        if (error) return reject(error);
+        resolve(result);
+      }
+    );
+
+    uploadStream.end(file.buffer);
+  });
+}
 
 var ready = (async function () {
   await mongoserver.connect();
@@ -287,55 +343,75 @@ router.get("/dashboard/summary", async function (req, res) {
 // Role     : Organizer / Admin (Bearer token)
 
 
-router.post("/create-expos", validate(createExpoSchema), async function (req, res) {
-  try {
-    var input = req.body;
-    var now = new Date();
 
-    // Validate Organizer ID
-    if (!req.user || !ObjectId.isValid(req.user.id)) {
-      return res.status(401).json({
-        Message: "Unauthorized or invalid organizer"
+router.post(
+  "/create-expos",
+  uploadExpoImage,
+  validate(createExpoSchema),
+  async function (req, res) {
+    var uploadedImage = null;
+
+    try {
+      var input = req.body;
+      var now = new Date();
+
+      // Validate Organizer ID
+      if (!req.user || !ObjectId.isValid(req.user.id)) {
+        return res.status(401).json({
+          Message: "Unauthorized or invalid organizer"
+        });
+      }
+
+      // Upload image to Cloudinary
+      if (req.file) {
+        uploadedImage = await uploadToCloudinary(req.file);
+      }
+
+      // Prepare Expo Document
+      var doc = {
+        title: input.title.trim(),
+        description: input.description || "",
+        theme: input.theme || "",
+        location: input.location.trim(),
+        startDate: new Date(input.startDate),
+        endDate: new Date(input.endDate),
+        status: "draft",
+        createdBy: new ObjectId(req.user.id),
+        createdAt: now,
+        updatedAt: now
+      };
+
+      // Save image details if uploaded
+      if (uploadedImage) {
+        doc.image = {
+          url: uploadedImage.secure_url,
+          publicId: uploadedImage.public_id
+        };
+      }
+
+      // Save Expo in Database
+      var result = await expos.insertOne(doc);
+      doc._id = result.insertedId;
+
+      return res.status(201).json({
+        Message: "Expo created successfully",
+        Expo: doc
       });
+
+    } catch (error) {
+      // Delete uploaded image if Expo creation fails
+      if (uploadedImage) {
+        try {
+          await cloudinary.uploader.destroy(uploadedImage.public_id);
+        } catch (deleteError) {
+          console.error("Cloudinary cleanup error:", deleteError);
+        }
+      }
+
+      return serverError(res, error);
     }
-
-    // Prepare Expo Document
-    var doc = {
-      title: input.title.trim(),
-
-      description: input.description || "",
-
-      theme: input.theme || "",
-
-      location: input.location.trim(),
-
-      startDate: new Date(input.startDate),
-
-      endDate: new Date(input.endDate),
-
-      status: "draft",
-
-      createdBy: new ObjectId(req.user.id),
-
-      createdAt: now,
-
-      updatedAt: now
-    };
-
-    // Save Expo in Database
-    var result = await expos.insertOne(doc);
-
-    doc._id = result.insertedId;
-
-    return res.status(201).json({
-      Message: "Expo created successfully",
-      Expo: doc
-    });
-
-  } catch (error) {
-    return serverError(res, error);
   }
-});
+);
 
 
 
@@ -386,75 +462,125 @@ router.get("/expo/:id", withExpo, async function (req, res) {
 // Role     : Organizer / Admin (Bearer token)
 
 
-router.put("/update-expo/:id", validate(updateExpoSchema), withExpo, async function (req, res) {
-  try {
-    var cur = req.expo;
-    var d = defined(req.body);
+router.put(
+  "/update-expo/:id",
+  uploadExpoImage,
 
-    // Check if at least one field is provided
-    if (Object.keys(d).length === 0) {
-      return res.status(400).json({
-        Message: "At least one field is required to update"
-      });
+  // Validate request body
+  function (req, res, next) {
+    if (req.file && (!req.body || Object.keys(req.body).length === 0)) {
+      req.body = {};
+      return next();
     }
 
-    // Prepare updated dates
-    var start = d.startDate
-      ? new Date(d.startDate)
-      : new Date(cur.startDate);
+    return validate(updateExpoSchema)(req, res, next);
+  },
 
-    var end = d.endDate
-      ? new Date(d.endDate)
-      : new Date(cur.endDate);
+  withExpo,
 
-    // Validate Expo dates
-    if (end <= start) {
-      return res.status(400).json({
-        Message: "endDate must be after startDate"
-      });
-    }
+  async function (req, res) {
+    var uploadedImage = null;
 
-    // Check existing sessions
-    if (d.startDate || d.endDate) {
-      var outside = await sessions.countDocuments({
-        expoId: cur._id,
-        $or: [
-          { startTime: { $lt: start } },
-          { endTime: { $gt: end } }
-        ]
-      });
+    try {
+      var cur = req.expo;
+      var d = defined(req.body || {});
 
-      if (outside > 0) {
-        return res.status(409).json({
-          Message: outside + " session(s) fall outside the new dates. Move them first."
+      // Check if any field or image is provided
+      if (Object.keys(d).length === 0 && !req.file) {
+        return res.status(400).json({
+          Message: "At least one field or image is required"
         });
       }
+
+      // Prepare updated dates
+      var start = d.startDate
+        ? new Date(d.startDate)
+        : new Date(cur.startDate);
+
+      var end = d.endDate
+        ? new Date(d.endDate)
+        : new Date(cur.endDate);
+
+      // Validate Expo dates
+      if (end <= start) {
+        return res.status(400).json({
+          Message: "endDate must be after startDate"
+        });
+      }
+
+      // Check existing sessions
+      if (d.startDate || d.endDate) {
+        var outside = await sessions.countDocuments({
+          expoId: cur._id,
+          $or: [
+            { startTime: { $lt: start } },
+            { endTime: { $gt: end } }
+          ]
+        });
+
+        if (outside > 0) {
+          return res.status(409).json({
+            Message: outside + " session(s) fall outside the new dates. Move them first."
+          });
+        }
+      }
+
+      // Prepare update fields
+      var set = Object.assign({}, d, {
+        updatedAt: new Date(),
+        updatedBy: new ObjectId(req.user.id)
+      });
+
+      // Upload new image
+      if (req.file) {
+        uploadedImage = await uploadToCloudinary(req.file);
+
+        set.image = {
+          url: uploadedImage.secure_url,
+          publicId: uploadedImage.public_id
+        };
+      }
+
+      // Update Expo in database
+      var updated = unwrap(
+        await expos.findOneAndUpdate(
+          { _id: cur._id },
+          { $set: set },
+          { returnDocument: "after" }
+        )
+      );
+
+      // Delete old image after successful update
+      if (uploadedImage && cur.image && cur.image.publicId) {
+        try {
+          await cloudinary.uploader.destroy(cur.image.publicId);
+        } catch (deleteError) {
+          console.error("Old image deletion error:", deleteError);
+        }
+      }
+
+      return res.json({
+        Message: "Expo updated successfully",
+        Expo: updated
+      });
+
+    } catch (error) {
+
+      // Cleanup newly uploaded image if update fails
+      if (uploadedImage) {
+        try {
+          await cloudinary.uploader.destroy(uploadedImage.public_id);
+        } catch (deleteError) {
+          console.error("Image cleanup error:", deleteError);
+        }
+      }
+
+      return serverError(res, error);
     }
-
-    // Prepare update fields
-    var set = Object.assign({}, d, {
-      updatedAt: new Date(),
-      updatedBy: new ObjectId(req.user.id)
-    });
-
-    // Update Expo in database
-    var updated = unwrap(
-      await expos.findOneAndUpdate(
-        { _id: cur._id },
-        { $set: set },
-        { returnDocument: "after" }
-      )
-    );
-
-    return res.json({
-      Message: "Expo updated successfully",
-      Expo: updated
-    });
-
-  } catch (error) {
-    return serverError(res, error);
   }
-});
+);
+
+
 
 
 // ---------- Delete expo (archive if it has data, otherwise delete) ----------
@@ -2661,6 +2787,509 @@ var safeEmail = function (to, subject, body) {
   try { Promise.resolve(sendemail(to, subject, body)).catch(function () { }); } catch (e) { }
 };
 
+/* ============================================================
+   ATTENDEE MANAGEMENT APIs
+   All routes are protected by Organizer/Admin authentication
+============================================================ */
+
+// Get All Pending Attendees
+router.get("/pending-attendees", async function (req, res) {
+    try {
+        var data = await users.find(
+            {
+                role: "Attendee",
+                status: "pending"
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        ).sort({ createdAt: -1 }).toArray();
+
+        return res.status(200).json({
+            Message: "Pending attendees fetched successfully",
+            Total: data.length,
+            Data: data
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Get All Active Attendees
+router.get("/attendees", async function (req, res) {
+    try {
+        var data = await users.find(
+            {
+                role: "Attendee",
+                status: "active",
+                emailVerified: true,
+                isSuspended: { $ne: true }
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        ).sort({ createdAt: -1 }).toArray();
+
+        return res.status(200).json({
+            Message: "Attendees fetched successfully",
+            Total: data.length,
+            Data: data
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Get Specific Attendee Profile
+router.get("/attendee-profile/:id", async function (req, res) {
+    try {
+        var attendee = await users.findOne(
+            {
+                _id: new ObjectId(req.params.id),
+                role: "Attendee"
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        );
+
+        if (!attendee) {
+            return res.status(404).json({
+                Message: "Attendee not found"
+            });
+        }
+
+        return res.status(200).json({
+            Message: "Attendee profile fetched successfully",
+            Data: attendee
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Update Specific Attendee
+router.put("/update-attendee/:id", async function (req, res) {
+    try {
+        var allowedFields = [
+            "name",
+            "phone",
+            "city",
+            "address",
+            "bio",
+            "profileImage"
+        ];
+
+        var updateData = {};
+
+        allowedFields.forEach(function (field) {
+            if (req.body[field] !== undefined) {
+                updateData[field] = req.body[field];
+            }
+        });
+
+        if (Object.keys(updateData).length === 0) {
+            return res.status(400).json({
+                Message: "Please provide valid attendee details to update"
+            });
+        }
+
+        updateData.updatedAt = new Date();
+
+        var result = await users.updateOne(
+            {
+                _id: new ObjectId(req.params.id),
+                role: "Attendee"
+            },
+            {
+                $set: updateData
+            }
+        );
+
+        if (result.matchedCount === 0) {
+            return res.status(404).json({
+                Message: "Attendee not found"
+            });
+        }
+
+        var updatedAttendee = await users.findOne(
+            { _id: new ObjectId(req.params.id) },
+            { projection: { password: 0, passwordHash: 0 } }
+        );
+
+        return res.status(200).json({
+            Message: "Attendee updated successfully",
+            Data: updatedAttendee
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Delete Specific Attendee
+router.delete("/delete-attendee/:id", async function (req, res) {
+    try {
+        var attendee = await users.findOne({
+            _id: new ObjectId(req.params.id),
+            role: "Attendee"
+        });
+
+        if (!attendee) {
+            return res.status(404).json({
+                Message: "Attendee not found"
+            });
+        }
+
+        await users.deleteOne({
+            _id: new ObjectId(req.params.id),
+            role: "Attendee"
+        });
+
+        await refreshTokens.deleteMany({
+            userId: attendee._id
+        });
+
+        await otps.deleteMany({
+            email: attendee.email
+        });
+
+        return res.status(200).json({
+            Message: "Attendee deleted successfully"
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Temporarily Suspend Attendee
+router.put("/suspend-attendee/:id", async function (req, res) {
+    try {
+        var reason = req.body.reason;
+
+        if (!reason || typeof reason !== "string" || !reason.trim()) {
+            return res.status(400).json({
+                Message: "Suspension reason is required"
+            });
+        }
+
+        var result = await users.updateOne(
+            {
+                _id: new ObjectId(req.params.id),
+                role: "Attendee",
+                status: "active",
+                emailVerified: true,
+                isSuspended: { $ne: true }
+            },
+            {
+                $set: {
+                    isSuspended: true,
+                    suspensionReason: reason.trim(),
+                    suspendedAt: new Date()
+                }
+            }
+        );
+
+        if (result.matchedCount === 0) {
+            var attendee = await users.findOne({
+                _id: new ObjectId(req.params.id),
+                role: "Attendee"
+            });
+
+            if (!attendee) {
+                return res.status(404).json({
+                    Message: "Attendee not found"
+                });
+            }
+
+            return res.status(400).json({
+                Message: "Attendee is not active or is already suspended"
+            });
+        }
+
+        return res.status(200).json({
+            Message: "Attendee suspended successfully"
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Get All Suspended Attendees
+router.get("/suspended-attendees", async function (req, res) {
+    try {
+        var data = await users.find(
+            {
+                role: "Attendee",
+                isSuspended: true
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        ).sort({ suspendedAt: -1 }).toArray();
+
+        return res.status(200).json({
+            Message: "Suspended attendees fetched successfully",
+            Total: data.length,
+            Data: data
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Get Specific Suspended Attendee Profile
+router.get("/suspended-attendee-profile/:id", async function (req, res) {
+    try {
+        var attendee = await users.findOne(
+            {
+                _id: new ObjectId(req.params.id),
+                role: "Attendee",
+                isSuspended: true
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        );
+
+        if (!attendee) {
+            return res.status(404).json({
+                Message: "Suspended attendee not found"
+            });
+        }
+
+        return res.status(200).json({
+            Message: "Suspended attendee profile fetched successfully",
+            Data: attendee
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Reactivate Suspended Attendee
+router.put("/reactivate-attendee/:id", async function (req, res) {
+    try {
+        var attendee = await users.findOne({
+            _id: new ObjectId(req.params.id),
+            role: "Attendee"
+        });
+
+        if (!attendee) {
+            return res.status(404).json({
+                Message: "Attendee not found"
+            });
+        }
+
+        if (!attendee.emailVerified || attendee.status !== "active") {
+            return res.status(400).json({
+                Message: "Attendee email must be verified and account must be active"
+            });
+        }
+
+        if (attendee.isSuspended !== true) {
+            return res.status(400).json({
+                Message: "Attendee is not suspended"
+            });
+        }
+
+        await users.updateOne(
+            {
+                _id: attendee._id,
+                role: "Attendee",
+                isSuspended: true
+            },
+            {
+                $set: {
+                    isSuspended: false,
+                    reactivatedAt: new Date()
+                },
+                $unset: {
+                    suspensionReason: "",
+                    suspendedAt: ""
+                }
+            }
+        );
+
+        return res.status(200).json({
+            Message: "Attendee reactivated successfully"
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Get All Reactivated Attendees
+router.get("/reactivated-attendees", async function (req, res) {
+    try {
+        var data = await users.find(
+            {
+                role: "Attendee",
+                reactivatedAt: { $exists: true },
+                isSuspended: false
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        ).sort({ reactivatedAt: -1 }).toArray();
+
+        return res.status(200).json({
+            Message: "Reactivated attendees fetched successfully",
+            Total: data.length,
+            Data: data
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Get Specific Reactivated Attendee Profile
+router.get("/reactivated-attendee-profile/:id", async function (req, res) {
+    try {
+        var attendee = await users.findOne(
+            {
+                _id: new ObjectId(req.params.id),
+                role: "Attendee",
+                reactivatedAt: { $exists: true },
+                isSuspended: false
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        );
+
+        if (!attendee) {
+            return res.status(404).json({
+                Message: "Reactivated attendee not found"
+            });
+        }
+
+        return res.status(200).json({
+            Message: "Reactivated attendee profile fetched successfully",
+            Data: attendee
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+//  Get Active Attendees Account List
+router.get("/activate-attendees-account-list", async function (req, res) {
+    try {
+        var data = await users.find(
+            {
+                role: "Attendee",
+                status: "active",
+                emailVerified: true,
+                isSuspended: { $ne: true }
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        ).sort({ createdAt: -1 }).toArray();
+
+        return res.status(200).json({
+            Message: "Active attendee accounts fetched successfully",
+            Total: data.length,
+            Data: data
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Get Deactivated Attendees Account List
+router.get("/deactivate-attendees-account-list", async function (req, res) {
+    try {
+        var data = await users.find(
+            {
+                role: "Attendee",
+                $or: [
+                    { status: "inactive" },
+                    { isDeactivated: true }
+                ]
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        ).sort({ updatedAt: -1 }).toArray();
+
+        return res.status(200).json({
+            Message: "Deactivated attendee accounts fetched successfully",
+            Total: data.length,
+            Data: data
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Attendee Summary
+router.get("/attendee-summary", async function (req, res) {
+    try {
+        var total = await users.countDocuments({
+            role: "Attendee"
+        });
+
+        var pending = await users.countDocuments({
+            role: "Attendee",
+            status: "pending"
+        });
+
+        var active = await users.countDocuments({
+            role: "Attendee",
+            status: "active",
+            emailVerified: true,
+            isSuspended: { $ne: true }
+        });
+
+        var suspended = await users.countDocuments({
+            role: "Attendee",
+            isSuspended: true
+        });
+
+        var reactivated = await users.countDocuments({
+            role: "Attendee",
+            reactivatedAt: { $exists: true },
+            isSuspended: false
+        });
+
+        var deactivated = await users.countDocuments({
+            role: "Attendee",
+            $or: [
+                { status: "inactive" },
+                { isDeactivated: true }
+            ]
+        });
+
+        return res.status(200).json({
+            Message: "Attendee summary fetched successfully",
+            Data: {
+                totalAttendees: total,
+                pendingAttendees: pending,
+                activeAttendees: active,
+                suspendedAttendees: suspended,
+                reactivatedAttendees: reactivated,
+                deactivatedAttendees: deactivated
+            }
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
 // ==========================================
 // EXHIBITOR APPROVAL APIs (become an Exhibitor)
 // ==========================================
@@ -2720,16 +3349,467 @@ async function reviewApplication(req, res, newStatus) {
     return serverError(res, error);
   }
 }
-// PATCH /organizer/exhibitor-applications/:requestId/approve
-// API Name : Approve Exhibitor Application
-// Purpose  : Approves a pending request, sets the user's role to Exhibitor and emails the user.
-// Role     : Organizer / Admin (Bearer token)
-router.patch("/exhibitor-applications/:requestId/approve", function (req, res) { return reviewApplication(req, res, "approved"); });
-// PATCH /organizer/exhibitor-applications/:requestId/reject
-// API Name : Reject Exhibitor Application
-// Purpose  : Rejects a pending request and emails the user.
-// Role     : Organizer / Admin (Bearer token)
-router.patch("/exhibitor-applications/:requestId/reject", function (req, res) { return reviewApplication(req, res, "rejected"); });
+
+// Purpose  : Approves a pending exhibitor request and emails the user.
+
+router.put("/approve-exhibitor/:requestId", function (req, res) {
+    return reviewApplication(req, res, "approved");
+});
+
+// Purpose  : Rejects a pending exhibitor request and emails the user.
+
+router.put("/reject-exhibitor/:requestId", function (req, res) {
+    return reviewApplication(req, res, "rejected");
+});
+
+
+// Purpose  : Changes an existing Exhibitor's role back to Attendee.
+
+router.put("/exhibitor-to-attendee/:userId", async function (req, res) {
+    try {
+        const { userId } = req.params;
+
+        if (!ObjectId.isValid(userId)) {
+            return res.status(400).json({
+                Message: "Invalid user ID"
+            });
+        }
+
+        const users = db.collection("users");
+
+        const user = await users.findOne({
+            _id: new ObjectId(userId)
+        });
+
+        if (!user) {
+            return res.status(404).json({
+                Message: "User not found"
+            });
+        }
+
+        if (user.role !== "Exhibitor") {
+            return res.status(400).json({
+                Message: "User is not an Exhibitor"
+            });
+        }
+
+        await users.updateOne(
+            { _id: new ObjectId(userId) },
+            {
+                $set: {
+                    role: "Attendee",
+                    updatedAt: new Date()
+                },
+                $unset: {
+                    companyName: ""
+                }
+            }
+        );
+
+        return res.status(200).json({
+            Message: "Exhibitor successfully converted to Attendee"
+        });
+
+    } catch (error) {
+        console.error("Convert Exhibitor Error:", error);
+
+        return res.status(500).json({
+            Message: "Internal server error"
+        });
+    }
+});
+
+
+// Purpose  : Converts an existing Attendee into an Exhibitor.
+
+router.put("/attendee-to-exhibitor/:userId", async function (req, res) {
+    try {
+        const { userId } = req.params;
+
+        if (!ObjectId.isValid(userId)) {
+            return res.status(400).json({
+                Message: "Invalid user ID"
+            });
+        }
+
+        const users = db.collection("users");
+
+        const user = await users.findOne({
+            _id: new ObjectId(userId)
+        });
+
+        if (!user) {
+            return res.status(404).json({
+                Message: "User not found"
+            });
+        }
+
+        if (user.role !== "Attendee") {
+            return res.status(400).json({
+                Message: "User is not an Attendee"
+            });
+        }
+
+        const { companyName } = req.body;
+
+        if (!companyName || !companyName.trim()) {
+            return res.status(400).json({
+                Message: "Company name is required"
+            });
+        }
+
+        await users.updateOne(
+            { _id: new ObjectId(userId) },
+            {
+                $set: {
+                    role: "Exhibitor",
+                    companyName: companyName.trim(),
+                    updatedAt: new Date()
+                }
+            }
+        );
+
+        return res.status(200).json({
+            Message: "Attendee successfully converted to Exhibitor"
+        });
+
+    } catch (error) {
+        console.error("Convert Attendee Error:", error);
+
+        return res.status(500).json({
+            Message: "Internal server error"
+        });
+    }
+});
+
+// Purpose  : Permanently deletes an Exhibitor account.
+
+router.delete("/delete-exhibitor/:userId", async function (req, res) {
+    try {
+        const { userId } = req.params;
+
+        if (!ObjectId.isValid(userId)) {
+            return res.status(400).json({
+                Message: "Invalid user ID"
+            });
+        }
+
+        const users = db.collection("users");
+        const exhibitorRequests = db.collection("exhibitor_requests");
+
+        const user = await users.findOne({
+            _id: new ObjectId(userId)
+        });
+
+        if (!user) {
+            return res.status(404).json({
+                Message: "Exhibitor not found"
+            });
+        }
+
+        if (user.role !== "Exhibitor") {
+            return res.status(400).json({
+                Message: "This user is not an Exhibitor"
+            });
+        }
+
+        await users.deleteOne({
+            _id: new ObjectId(userId)
+        });
+
+        await exhibitorRequests.deleteMany({
+            userId: new ObjectId(userId)
+        });
+
+        return res.status(200).json({
+            Message: "Exhibitor account permanently deleted successfully"
+        });
+
+    } catch (error) {
+        console.error("Delete Exhibitor Error:", error);
+
+        return res.status(500).json({
+            Message: "Internal server error"
+        });
+    }
+});
+
+// Purpose  : Fetch all exhibitor applications waiting for approval.
+
+router.get("/pending-exhibitor-requests", async function (req, res) {
+    try {
+        const requests = await db.collection("exhibitor_requests")
+            .find({ status: "pending" })
+            .sort({ createdAt: -1 })
+            .toArray();
+
+        return res.status(200).json({
+            Message: "Pending exhibitor requests fetched successfully",
+            Total: requests.length,
+            Data: requests
+        });
+
+    } catch (error) {
+        console.error("Pending Requests Error:", error);
+
+        return res.status(500).json({
+            Message: "Internal server error"
+        });
+    }
+});
+
+// Purpose  : Fetch all approved exhibitor applications.
+
+router.get("/approved-exhibitor-requests", async function (req, res) {
+    try {
+        const requests = await db.collection("exhibitor_requests")
+            .find({ status: "approved" })
+            .sort({ createdAt: -1 })
+            .toArray();
+
+        return res.status(200).json({
+            Message: "Approved exhibitor requests fetched successfully",
+            Total: requests.length,
+            Data: requests
+        });
+
+    } catch (error) {
+        console.error("Approved Requests Error:", error);
+
+        return res.status(500).json({
+            Message: "Internal server error"
+        });
+    }
+});
+
+// Purpose  : Fetch all rejected exhibitor applications.
+
+router.get("/rejected-exhibitor-requests", async function (req, res) {
+    try {
+        const requests = await db.collection("exhibitor_requests")
+            .find({ status: "rejected" })
+            .sort({ createdAt: -1 })
+            .toArray();
+
+        return res.status(200).json({
+            Message: "Rejected exhibitor requests fetched successfully",
+            Total: requests.length,
+            Data: requests
+        });
+
+    } catch (error) {
+        console.error("Rejected Requests Error:", error);
+
+        return res.status(500).json({
+            Message: "Internal server error"
+        });
+    }
+});
+
+// Purpose  : Temporarily suspends an exhibitor account.
+
+router.put("/suspend-exhibitor/:userId", async function (req, res) {
+    try {
+        const { userId } = req.params;
+        const { reason } = req.body;
+
+        if (!ObjectId.isValid(userId)) {
+            return res.status(400).json({
+                Message: "Invalid user ID"
+            });
+        }
+
+        if (!reason || typeof reason !== "string" || !reason.trim()) {
+            return res.status(400).json({
+                Message: "Suspension reason is required"
+            });
+        }
+
+        const users = db.collection("users");
+
+        const result = await users.updateOne(
+            {
+                _id: new ObjectId(userId),
+                role: "Exhibitor",
+                isSuspended: { $ne: true }
+            },
+            {
+                $set: {
+                    isSuspended: true,
+                    suspensionReason: reason.trim(),
+                    suspendedAt: new Date()
+                }
+            }
+        );
+
+        if (result.matchedCount === 0) {
+            const user = await users.findOne({
+                _id: new ObjectId(userId)
+            });
+
+            if (!user) {
+                return res.status(404).json({
+                    Message: "User not found"
+                });
+            }
+
+            if (user.role !== "Exhibitor") {
+                return res.status(400).json({
+                    Message: "User is not an Exhibitor"
+                });
+            }
+
+            return res.status(400).json({
+                Message: "Exhibitor account is already suspended"
+            });
+        }
+
+        return res.status(200).json({
+            Message: "Exhibitor account suspended successfully"
+        });
+
+    } catch (error) {
+        console.error("Suspend Exhibitor Error:", error);
+
+        return res.status(500).json({
+            Message: "Internal server error"
+        });
+    }
+});
+
+// Get All Suspended Exhibitors
+
+router.get("/suspended-exhibitors", async function (req, res) {
+  try {
+    await ready;
+
+    var suspendedExhibitors = await users.find(
+      {
+        role: "Exhibitor",
+        isSuspended: true
+      },
+      {
+        projection: {
+          password: 0,
+          passwordHash: 0
+        }
+      }
+    ).sort({ createdAt: -1 }).toArray();
+
+    return res.status(200).json({
+      Message: "Suspended Exhibitors fetched successfully",
+      Total: suspendedExhibitors.length,
+      Data: suspendedExhibitors
+    });
+
+  } catch (error) {
+    console.log("Get Suspended Exhibitors Error:", error);
+
+    return res.status(500).json({
+      Message: "Internal Server Error"
+    });
+  }
+});
+
+// Purpose  : Reactivates a previously suspended exhibitor account.
+
+router.put("/reactivate-exhibitor/:userId", async function (req, res) {
+    try {
+        const { userId } = req.params;
+
+        if (!ObjectId.isValid(userId)) {
+            return res.status(400).json({
+                Message: "Invalid user ID"
+            });
+        }
+
+        const users = db.collection("users");
+
+        const result = await users.updateOne(
+            {
+                _id: new ObjectId(userId),
+                role: "Exhibitor",
+                isSuspended: true
+            },
+            {
+                $set: {
+                    isSuspended: false,
+                    reactivatedAt: new Date()
+                },
+                $unset: {
+                    suspensionReason: "",
+                    suspendedAt: ""
+                }
+            }
+        );
+
+        if (result.matchedCount === 0) {
+            const user = await users.findOne({
+                _id: new ObjectId(userId)
+            });
+
+            if (!user) {
+                return res.status(404).json({
+                    Message: "User not found"
+                });
+            }
+
+            if (user.role !== "Exhibitor") {
+                return res.status(400).json({
+                    Message: "User is not an Exhibitor"
+                });
+            }
+
+            return res.status(400).json({
+                Message: "Exhibitor account is not suspended"
+            });
+        }
+
+        return res.status(200).json({
+            Message: "Exhibitor account reactivated successfully"
+        });
+
+    } catch (error) {
+        console.error("Reactivate Exhibitor Error:", error);
+
+        return res.status(500).json({
+            Message: "Internal server error"
+        });
+    }
+});
+
+
+router.get("/reactivated-exhibitors", async function (req, res) {
+  try {
+    await ready;
+
+    var reactivatedExhibitors = await users.find(
+      {
+        role: "Exhibitor",
+        isSuspended: false
+      },
+      {
+        projection: {
+          password: 0,
+          passwordHash: 0
+        }
+      }
+    ).sort({ createdAt: -1 }).toArray();
+
+    return res.status(200).json({
+      Message: "Reactivated Exhibitors fetched successfully",
+      Total: reactivatedExhibitors.length,
+      Data: reactivatedExhibitors
+    });
+
+  } catch (error) {
+    console.log("Get Reactivated Exhibitors Error:", error);
+
+    return res.status(500).json({
+      Message: "Internal Server Error"
+    });
+  }
+});
 
 // ==========================================
 // EXPO APPLICATION APIs (Exhibitors applying for an expo)
@@ -2855,7 +3935,7 @@ router.get("/expo-applications/:applicationId/documents/:docId", async function 
 // API Name : Exhibitor Details
 // Purpose  : One Exhibitor: profile, application history and booths in all expos.
 // Role     : Organizer / Admin (Bearer token)
-router.get("/exhibitors/:exhibitorId", async function (req, res) {
+router.get("/exhibitor-profile/:exhibitorId", async function (req, res) {
   try {
     var uid = new ObjectId(req.params.exhibitorId);
     var user = await users.findOne(
