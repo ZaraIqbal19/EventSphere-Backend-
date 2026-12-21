@@ -259,38 +259,88 @@ async function mySessionIds(uid, expoId) {
 // API Name : List Expos
 // Purpose  : Lists published / completed expos (?when=upcoming|past|all&q=&page=&limit=) and whether the Attendee is registered.
 // Role     : Attendee (Bearer token)
+
 router.get("/expos", async function (req, res) {
   try {
     var q = parseQuery(expoListQuerySchema, req, res);
     if (!q) return;
+
     var now = new Date();
-    var filter = { status: { $in: VISIBLE } };
-    if (q.when === "upcoming") filter.endDate = { $gte: now };
-    if (q.when === "past") filter.endDate = { $lt: now };
+
+    // Only show published and completed expos
+    var filter = {
+      status: { $in: VISIBLE }
+    };
+
+    // Filter upcoming or past expos
+    if (q.when === "upcoming") {
+      filter.endDate = { $gte: now };
+    }
+
+    if (q.when === "past") {
+      filter.endDate = { $lt: now };
+    }
+
+    // Search expos
     if (q.q) {
       var rx = containsRx(q.q);
-      filter.$or = [{ title: rx }, { theme: rx }, { location: rx }];
+
+      filter.$or = [
+        { title: rx },
+        { theme: rx },
+        { location: rx }
+      ];
     }
+
+    // Total expos count
     var total = await expos.countDocuments(filter);
+
+    // Fetch expos
     var list = await expos.find(filter)
       .sort({ startDate: q.when === "past" ? -1 : 1 })
       .skip((q.page - 1) * q.limit)
       .limit(q.limit)
       .toArray();
-    var ids = list.map(function (e) { return e._id; });
-    var mine = ids.length
-      ? await registrations.find({ userId: me(req), expoId: { $in: ids }, sessionId: null }).project({ expoId: 1 }).toArray()
-      : [];
-    var regSet = {};
-    mine.forEach(function (x) { regSet[String(x.expoId)] = true; });
-    return res.json({
-      Page: q.page, Limit: q.limit, Total: total,
-      Expos: list.map(function (e) { return Object.assign(expoView(e), { registered: !!regSet[String(e._id)] }); }),
+
+    // Get logged-in attendee's registrations
+    var ids = list.map(function (e) {
+      return e._id;
     });
+
+    var mine = ids.length
+      ? await registrations.find({
+          userId: me(req),
+          expoId: { $in: ids },
+          sessionId: null
+        }).project({ expoId: 1 }).toArray()
+      : [];
+
+    var regSet = {};
+
+    mine.forEach(function (x) {
+      regSet[String(x.expoId)] = true;
+    });
+
+    return res.json({
+      Page: q.page,
+      Limit: q.limit,
+      Total: total,
+      TotalPages: Math.ceil(total / q.limit),
+      Expos: list.map(function (e) {
+        return Object.assign(
+          expoView(e),
+          {
+            registered: !!regSet[String(e._id)]
+          }
+        );
+      })
+    });
+
   } catch (error) {
     return serverError(res, error);
   }
 });
+
 
 // ---------- One expo (details) ----------
 // GET /attendee/expos/:expoId
