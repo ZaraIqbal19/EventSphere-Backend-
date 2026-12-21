@@ -16,8 +16,14 @@ var { MongoClient, ObjectId } = require("mongodb");
 var { auth } = require("../Authentication & Authorization/auth");
 var path = require("path");
 var sendemail = require("../Services/emailservice");
+var multer = require("multer");
+var cloudinary = require("cloudinary").v2;
 require("dotenv").config();
-
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+  api_key: process.env.CLOUDINARY_API_KEY,
+  api_secret: process.env.CLOUDINARY_API_SECRET
+});
 var router = express.Router();
 
 /* ================= CONFIG ================= */
@@ -34,7 +40,9 @@ var db = mongoserver.db(process.env.DATABASE_NAME || "EventSphereManagement");
 var users = db.collection("users");
 var exhibitorReqs = db.collection("exhibitor_requests");
 var expos = db.collection("expos");
+var floors = db.collection("floors");
 var booths = db.collection("booths");
+var expoBoothAllocations = db.collection("expo_booth_allocations");
 var sessions = db.collection("expo_sessions");
 var registrations = db.collection("registrations");
 var bookmarks = db.collection("bookmarks");
@@ -44,13 +52,64 @@ var feedback = db.collection("feedback");
 var supportRequests = db.collection("support_requests");
 var expoApps = db.collection("expo_applications");
 var refreshTokens = db.collection("refresh_tokens");   // used by block / delete user (moved from auth.js)
-var otps = db.collection("otps");                       // used by delete user (moved from auth.js)
+var otps = db.collection("otps");             
+
+var upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 5 * 1024 * 1024
+  },
+  fileFilter: function (req, file, cb) {
+    var allowedTypes = ["image/jpeg", "image/png", "image/webp"];
+
+    if (!allowedTypes.includes(file.mimetype)) {
+      return cb(new Error("Only JPG, PNG and WEBP images are allowed"));
+    }
+
+    cb(null, true);
+  }
+});
+
+// Handle Multer errors
+function uploadExpoImage(req, res, next) {
+  upload.single("image")(req, res, function (error) {
+    if (error) {
+      return res.status(400).json({
+        Message: error.message
+      });
+    }
+
+    console.log("BODY:", req.body);
+    console.log("FILE:", req.file);
+
+    next();
+  });
+}
+
+// Upload image to Cloudinary
+function uploadToCloudinary(file) {
+  return new Promise(function (resolve, reject) {
+    var uploadStream = cloudinary.uploader.upload_stream(
+      {
+        folder: "eventsphere/expos",
+        resource_type: "image"
+      },
+      function (error, result) {
+        if (error) return reject(error);
+        resolve(result);
+      }
+    );
+
+    uploadStream.end(file.buffer);
+  });
+}
 
 var ready = (async function () {
   await mongoserver.connect();
   await expos.createIndex({ status: 1, startDate: -1 });
   await booths.createIndex({ expoId: 1, boothNumber: 1 }, { unique: true });   // no duplicate booth number in one expo
   await booths.createIndex({ exhibitorId: 1 });
+  await expoBoothAllocations.createIndex({ expoId: 1, boothId: 1 }, { unique: true });
   await sessions.createIndex({ expoId: 1, startTime: 1 });
   await sessions.createIndex({ expoId: 1, locationKey: 1, startTime: 1 });
   await exhibitorReqs.createIndex({ status: 1, createdAt: -1 });
@@ -283,52 +342,77 @@ router.get("/dashboard/summary", async function (req, res) {
 // Purpose  : Creates a new expo in 'draft' status.
 // Role     : Organizer / Admin (Bearer token)
 
-router.post("/create-expos", validate(createExpoSchema), async function (req, res) {
-  try {
-    var input = req.body;
-    var now = new Date();
 
-    // Validate organizer ID
-    if (!req.user || !ObjectId.isValid(req.user.id)) {
-      return res.status(401).json({
-        Message: "Unauthorized or invalid organizer"
+
+router.post(
+  "/create-expos",
+  uploadExpoImage,
+  validate(createExpoSchema),
+  async function (req, res) {
+    var uploadedImage = null;
+
+    try {
+      var input = req.body;
+      var now = new Date();
+
+      // Validate Organizer ID
+      if (!req.user || !ObjectId.isValid(req.user.id)) {
+        return res.status(401).json({
+          Message: "Unauthorized or invalid organizer"
+        });
+      }
+
+      // Upload image to Cloudinary
+      if (req.file) {
+        uploadedImage = await uploadToCloudinary(req.file);
+      }
+
+      // Prepare Expo Document
+      var doc = {
+        title: input.title.trim(),
+        description: input.description || "",
+        theme: input.theme || "",
+        location: input.location.trim(),
+        startDate: new Date(input.startDate),
+        endDate: new Date(input.endDate),
+        status: "draft",
+        createdBy: new ObjectId(req.user.id),
+        createdAt: now,
+        updatedAt: now
+      };
+
+      // Save image details if uploaded
+      if (uploadedImage) {
+        doc.image = {
+          url: uploadedImage.secure_url,
+          publicId: uploadedImage.public_id
+        };
+      }
+
+      // Save Expo in Database
+      var result = await expos.insertOne(doc);
+      doc._id = result.insertedId;
+
+      return res.status(201).json({
+        Message: "Expo created successfully",
+        Expo: doc
       });
+
+    } catch (error) {
+      // Delete uploaded image if Expo creation fails
+      if (uploadedImage) {
+        try {
+          await cloudinary.uploader.destroy(uploadedImage.public_id);
+        } catch (deleteError) {
+          console.error("Cloudinary cleanup error:", deleteError);
+        }
+      }
+
+      return serverError(res, error);
     }
-
-    // Prepare Expo document
-    var doc = {
-      title: input.title.trim(),
-      description: input.description || "",
-      theme: input.theme || "",
-      location: input.location.trim(),
-
-      startDate: new Date(input.startDate),
-      endDate: new Date(input.endDate),
-
-      floorPlan: input.floorPlan || DEFAULT_FLOOR_PLAN,
-
-      status: "draft",
-
-      createdBy: new ObjectId(req.user.id),
-
-      createdAt: now,
-      updatedAt: now
-    };
-
-    // Save Expo in database
-    var result = await expos.insertOne(doc);
-
-    doc._id = result.insertedId;
-
-    return res.status(201).json({
-      Message: "Expo created successfully",
-      Expo: doc
-    });
-
-  } catch (error) {
-    return serverError(res, error);
   }
-});
+);
+
 
 
 // ---------- List expos (?page=1&limit=20&status=published) ----------
@@ -377,96 +461,127 @@ router.get("/expo/:id", withExpo, async function (req, res) {
 // Purpose  : Edits expo fields; checks existing sessions and booths still fit the new dates / floor plan.
 // Role     : Organizer / Admin (Bearer token)
 
-router.put("/update-expo/:id", validate(updateExpoSchema), withExpo, async function (req, res) {
-  try {
-    var cur = req.expo;
-    var d = defined(req.body);
 
-    if (Object.keys(d).length === 0) {
-      return res.status(400).json({
-        Message: "At least one field is required to update"
-      });
+router.put(
+  "/update-expo/:id",
+  uploadExpoImage,
+
+  // Validate request body
+  function (req, res, next) {
+    if (req.file && (!req.body || Object.keys(req.body).length === 0)) {
+      req.body = {};
+      return next();
     }
 
-    var start = d.startDate ? new Date(d.startDate) : new Date(cur.startDate);
-    var end = d.endDate ? new Date(d.endDate) : new Date(cur.endDate);
+    return validate(updateExpoSchema)(req, res, next);
+  },
 
-    if (end <= start) {
-      return res.status(400).json({
-        Message: "endDate must be after startDate"
-      });
-    }
+  withExpo,
 
-    // Check existing sessions
-    if (d.startDate || d.endDate) {
-      var outside = await sessions.countDocuments({
-        expoId: cur._id,
-        $or: [
-          { startTime: { $lt: start } },
-          { endTime: { $gt: end } }
-        ]
-      });
+  async function (req, res) {
+    var uploadedImage = null;
 
-      if (outside > 0) {
-        return res.status(409).json({
-          Message: outside + " session(s) fall outside the new dates. Move them first."
+    try {
+      var cur = req.expo;
+      var d = defined(req.body || {});
+
+      // Check if any field or image is provided
+      if (Object.keys(d).length === 0 && !req.file) {
+        return res.status(400).json({
+          Message: "At least one field or image is required"
         });
       }
-    }
 
-    // Check existing booths
-    if (d.floorPlan) {
-      var tooBig = await booths.countDocuments({
-        expoId: cur._id,
-        $or: [
-          {
-            $expr: {
-              $gt: [
-                { $add: ["$x", "$width"] },
-                d.floorPlan.width
-              ]
-            }
-          },
-          {
-            $expr: {
-              $gt: [
-                { $add: ["$y", "$height"] },
-                d.floorPlan.height
-              ]
-            }
-          }
-        ]
-      });
+      // Prepare updated dates
+      var start = d.startDate
+        ? new Date(d.startDate)
+        : new Date(cur.startDate);
 
-      if (tooBig > 0) {
-        return res.status(409).json({
-          Message: tooBig + " booth(s) do not fit in the new floor plan."
+      var end = d.endDate
+        ? new Date(d.endDate)
+        : new Date(cur.endDate);
+
+      // Validate Expo dates
+      if (end <= start) {
+        return res.status(400).json({
+          Message: "endDate must be after startDate"
         });
       }
+
+      // Check existing sessions
+      if (d.startDate || d.endDate) {
+        var outside = await sessions.countDocuments({
+          expoId: cur._id,
+          $or: [
+            { startTime: { $lt: start } },
+            { endTime: { $gt: end } }
+          ]
+        });
+
+        if (outside > 0) {
+          return res.status(409).json({
+            Message: outside + " session(s) fall outside the new dates. Move them first."
+          });
+        }
+      }
+
+      // Prepare update fields
+      var set = Object.assign({}, d, {
+        updatedAt: new Date(),
+        updatedBy: new ObjectId(req.user.id)
+      });
+
+      // Upload new image
+      if (req.file) {
+        uploadedImage = await uploadToCloudinary(req.file);
+
+        set.image = {
+          url: uploadedImage.secure_url,
+          publicId: uploadedImage.public_id
+        };
+      }
+
+      // Update Expo in database
+      var updated = unwrap(
+        await expos.findOneAndUpdate(
+          { _id: cur._id },
+          { $set: set },
+          { returnDocument: "after" }
+        )
+      );
+
+      // Delete old image after successful update
+      if (uploadedImage && cur.image && cur.image.publicId) {
+        try {
+          await cloudinary.uploader.destroy(cur.image.publicId);
+        } catch (deleteError) {
+          console.error("Old image deletion error:", deleteError);
+        }
+      }
+
+      return res.json({
+        Message: "Expo updated successfully",
+        Expo: updated
+      });
+
+    } catch (error) {
+
+      // Cleanup newly uploaded image if update fails
+      if (uploadedImage) {
+        try {
+          await cloudinary.uploader.destroy(uploadedImage.public_id);
+        } catch (deleteError) {
+          console.error("Image cleanup error:", deleteError);
+        }
+      }
+
+      return serverError(res, error);
     }
-
-    var set = Object.assign({}, d, {
-      updatedAt: new Date(),
-      updatedBy: new ObjectId(req.user.id)
-    });
-
-    var updated = unwrap(
-      await expos.findOneAndUpdate(
-        { _id: cur._id },
-        { $set: set },
-        { returnDocument: "after" }
-      )
-    );
-
-    return res.json({
-      Message: "Expo updated successfully",
-      Expo: updated
-    });
-
-  } catch (error) {
-    return serverError(res, error);
   }
-});
+);
+
+
+
 
 // ---------- Delete expo (archive if it has data, otherwise delete) ----------
 // DELETE /organizer/expos/:id
@@ -528,6 +643,294 @@ router.delete("/delete-expo/:id", withExpo, async function (req, res) {
 });
 
 // ==========================================
+// FLOOR MANAGEMENT APIs
+// ==========================================
+
+router.post("/create-floor", async function (req, res) {
+  try {
+    var input = req.body;
+    var now = new Date();
+
+    // Validate Floor Name
+    if (!input.floorName || input.floorName.trim().length < 2) {
+      return res.status(400).json({
+        Message: "Floor name is required and must contain at least 2 characters"
+      });
+    }
+
+    if (input.floorName.trim().length > 100) {
+      return res.status(400).json({
+        Message: "Floor name cannot exceed 100 characters"
+      });
+    }
+
+    // Validate Organizer ID
+    if (!req.user || !ObjectId.isValid(req.user.id)) {
+      return res.status(401).json({
+        Message: "Unauthorized or invalid organizer"
+      });
+    }
+
+    // Prepare Floor Document
+    var doc = {
+      floorName: input.floorName.trim(),
+
+      description: input.description || "",
+
+      maxBooths: 30,
+
+      boothCount: 0,
+
+      createdBy: new ObjectId(req.user.id),
+
+      createdAt: now,
+
+      updatedAt: now
+    };
+
+    // Save Floor
+    var result = await floors.insertOne(doc);
+
+    doc._id = result.insertedId;
+
+    return res.status(201).json({
+      Message: "Floor created successfully",
+      Floor: doc
+    });
+
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
+
+router.get("/get-floors", async function (req, res) {
+  try {
+
+    // Validate Organizer ID
+    if (!req.user || !ObjectId.isValid(req.user.id)) {
+      return res.status(401).json({
+        Message: "Unauthorized or invalid organizer"
+      });
+    }
+
+    // Fetch Organizer Floors
+    var result = await floors.find({
+      createdBy: new ObjectId(req.user.id)
+    }).sort({ createdAt: -1 }).toArray();
+
+    return res.json({
+      Message: "Floors fetched successfully",
+      Total: result.length,
+      Floors: result
+    });
+
+  } catch (error) {
+    console.log("GET FLOORS ERROR:", error);
+    return serverError(res, error);
+  }
+});
+
+router.get("/get-floor/:id", async function (req, res) {
+  try {
+
+    // Validate Organizer ID
+    if (!req.user || !ObjectId.isValid(req.user.id)) {
+      return res.status(401).json({
+        Message: "Unauthorized or invalid organizer"
+      });
+    }
+
+    // Validate Floor ID
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({
+        Message: "Invalid floor ID"
+      });
+    }
+
+    // Fetch Specific Floor
+    var floor = await floors.findOne({
+      _id: new ObjectId(req.params.id),
+      createdBy: new ObjectId(req.user.id)
+    });
+
+    // Check Floor Exists
+    if (!floor) {
+      return res.status(404).json({
+        Message: "Floor not found"
+      });
+    }
+
+    return res.json({
+      Message: "Floor fetched successfully",
+      Floor: floor
+    });
+
+  } catch (error) {
+    console.log("GET SINGLE FLOOR ERROR:", error);
+    return serverError(res, error);
+  }
+});
+
+router.put("/update-floor/:id", async function (req, res) {
+  try {
+    var input = req.body;
+
+    // Validate Organizer ID
+    if (!req.user || !ObjectId.isValid(req.user.id)) {
+      return res.status(401).json({
+        Message: "Unauthorized or invalid organizer"
+      });
+    }
+
+    // Validate Floor ID
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({
+        Message: "Invalid floor ID"
+      });
+    }
+
+    // Find Existing Floor
+    var cur = await floors.findOne({
+      _id: new ObjectId(req.params.id),
+      createdBy: new ObjectId(req.user.id)
+    });
+
+    if (!cur) {
+      return res.status(404).json({
+        Message: "Floor not found"
+      });
+    }
+
+    // Validate Floor Name
+    if (!input.floorName || input.floorName.trim().length < 2) {
+      return res.status(400).json({
+        Message: "Floor name is required and must contain at least 2 characters"
+      });
+    }
+
+    if (input.floorName.trim().length > 100) {
+      return res.status(400).json({
+        Message: "Floor name cannot exceed 100 characters"
+      });
+    }
+
+    // Validate Booth Capacity
+    if (
+      input.maxBooths === undefined ||
+      !Number.isInteger(input.maxBooths) ||
+      input.maxBooths < 1 ||
+      input.maxBooths > 30
+    ) {
+      return res.status(400).json({
+        Message: "Maximum booth capacity must be between 1 and 30"
+      });
+    }
+
+    // Check Existing Booth Count
+    var totalBooths = await booths.countDocuments({
+      floorId: cur._id
+    });
+
+    if (input.maxBooths < totalBooths) {
+      return res.status(409).json({
+        Message: "Capacity cannot be less than existing booths",
+        ExistingBooths: totalBooths
+      });
+    }
+
+    // Prepare Updated Floor
+    var set = {
+      floorName: input.floorName.trim(),
+
+      description: input.description || "",
+
+      maxBooths: input.maxBooths,
+
+      updatedAt: new Date()
+    };
+
+    // Update Floor
+    await floors.updateOne(
+      { _id: cur._id },
+      { $set: set }
+    );
+
+    // Fetch Updated Floor
+    var updated = await floors.findOne({
+      _id: cur._id
+    });
+
+    return res.json({
+      Message: "Floor updated successfully",
+      Floor: updated
+    });
+
+  } catch (error) {
+    console.log("UPDATE FLOOR ERROR:", error);
+    return serverError(res, error);
+  }
+});
+
+
+router.delete("/delete-floor/:id", async function (req, res) {
+  try {
+
+    // Validate Organizer ID
+    if (!req.user || !ObjectId.isValid(req.user.id)) {
+      return res.status(401).json({
+        Message: "Unauthorized or invalid organizer"
+      });
+    }
+
+    // Validate Floor ID
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({
+        Message: "Invalid floor ID"
+      });
+    }
+
+    // Find Floor
+    var floor = await floors.findOne({
+      _id: new ObjectId(req.params.id),
+      createdBy: new ObjectId(req.user.id)
+    });
+
+    if (!floor) {
+      return res.status(404).json({
+        Message: "Floor not found"
+      });
+    }
+
+    // Check Existing Booths
+    var totalBooths = await booths.countDocuments({
+      floorId: floor._id
+    });
+
+    if (totalBooths > 0) {
+      return res.status(409).json({
+        Message: "Cannot delete floor. Please delete all booths first.",
+        TotalBooths: totalBooths
+      });
+    }
+
+    // Delete Floor
+    await floors.deleteOne({
+      _id: floor._id,
+      createdBy: new ObjectId(req.user.id)
+    });
+
+    return res.json({
+      Message: "Floor deleted successfully",
+      DeletedFloor: floor.floorName
+    });
+
+  } catch (error) {
+    console.log("DELETE FLOOR ERROR:", error);
+    return serverError(res, error);
+  }
+});
+
+// ==========================================
 // BOOTH MANAGEMENT APIs
 // ==========================================
 
@@ -552,41 +955,1403 @@ var boothView = function (b) {
 };
 
 // ---------- Create booth on the floor plan ----------
-// POST /organizer/expos/:id/booths
-// API Name : Create Booth
-// Purpose  : Adds a booth to the expo floor plan (checks size, overlap and booth limit).
-// Role     : Organizer / Admin (Bearer token)
-router.post("/expos/:id/booths", validate(createBoothSchema), withExpo, async function (req, res) {
-  try {
-    var input = req.body;
-    var count = await booths.countDocuments({ expoId: req.expo._id });
-    if (count >= MAX_BOOTHS_PER_EXPO) return res.status(409).json({ Message: "Booth limit reached for this expo" });
 
-    var problem = await checkBoothPlacement(req.expo, input, null);
-    if (problem) return res.status(problem.code).json({ Message: problem.msg });
 
-    var now = new Date();
-    var doc = {
-      expoId: req.expo._id,
-      boothNumber: input.boothNumber.toUpperCase(),
-      size: input.size,
-      price: input.price === undefined ? 0 : input.price,
-      notes: input.notes || "",
-      x: input.x, y: input.y, width: input.width, height: input.height,
-      exhibitorId: null,                                 // null = available
-      companyName: null,
-      createdAt: now,
-      updatedAt: now,
-    };
-    var r = await booths.insertOne(doc);
-    doc._id = r.insertedId;
-    
-    return res.status(201).json({ Message: "Booth created", Booth: boothView(doc) });
-  } catch (error) {
-    if (error && error.code === 11000) return res.status(409).json({ Message: "Booth number already exists in this expo" });
-    return serverError(res, error);
+router.post(
+  "/create-booth/:floorId",
+  auth("Organizer"),
+  async function (req, res) {
+    try {
+      var input = req.body;
+      var floorId = req.params.floorId;
+
+      // Validate Floor ID
+      if (!ObjectId.isValid(floorId)) {
+        return res.status(400).json({
+          Message: "Invalid Floor ID"
+        });
+      }
+
+      // Validate Booth Number
+      if (
+        !input.boothNumber ||
+        typeof input.boothNumber !== "string" ||
+        input.boothNumber.trim().length === 0
+      ) {
+        return res.status(400).json({
+          Message: "Booth number is required"
+        });
+      }
+
+      // Validate Booth Size
+      if (
+        !input.size ||
+        typeof input.size !== "string" ||
+        input.size.trim().length === 0
+      ) {
+        return res.status(400).json({
+          Message: "Booth size is required"
+        });
+      }
+
+      // Validate Price
+      var price = input.price === undefined ? 0 : input.price;
+
+      if (
+        typeof price !== "number" ||
+        !Number.isFinite(price) ||
+        price < 0
+      ) {
+        return res.status(400).json({
+          Message: "Price must be a valid non-negative number"
+        });
+      }
+
+      // Check Floor Exists
+      var floor = await floors.findOne({
+        _id: new ObjectId(floorId)
+      });
+
+      if (!floor) {
+        return res.status(404).json({
+          Message: "Floor not found"
+        });
+      }
+
+      // Check Booth Limit
+      var count = await booths.countDocuments({
+        floorId: floor._id
+      });
+
+      var maxBooths = floor.maxBooths || 30;
+
+      if (count >= maxBooths) {
+        return res.status(409).json({
+          Message: "Maximum booth limit reached for this floor"
+        });
+      }
+
+      // Check Duplicate Booth Number
+      var boothNumber = input.boothNumber.trim().toUpperCase();
+
+      var existingBooth = await booths.findOne({
+        floorId: floor._id,
+        boothNumber: boothNumber
+      });
+
+      if (existingBooth) {
+        return res.status(409).json({
+          Message: "Booth number already exists in this floor"
+        });
+      }
+
+      // Create Booth
+      var now = new Date();
+
+      var doc = {
+        floorId: floor._id,
+        boothNumber: boothNumber,
+        size: input.size.trim(),
+        price: price,
+        notes: input.notes || "",
+        exhibitorId: null,
+        companyName: null,
+        createdBy: new ObjectId(req.user.id),
+        createdAt: now,
+        updatedAt: now
+      };
+
+      var result = await booths.insertOne(doc);
+
+      doc._id = result.insertedId;
+
+      // Update Floor Booth Count
+      await floors.updateOne(
+        { _id: floor._id },
+        {
+          $inc: { boothCount: 1 },
+          $set: { updatedAt: now }
+        }
+      );
+
+      return res.status(201).json({
+        Message: "Booth created successfully",
+        Booth: boothView(doc)
+      });
+
+    } catch (error) {
+      if (error && error.code === 11000) {
+        return res.status(409).json({
+          Message: "Booth number already exists in this floor"
+        });
+      }
+
+      return serverError(res, error);
+    }
   }
-});
+);
+
+
+router.post(
+  "/create-multiple-booths/:floorId",
+  auth("Organizer"),
+  async function (req, res) {
+    try {
+      var floorId = req.params.floorId;
+      var input = req.body;
+
+      // Validate Floor ID
+      if (!ObjectId.isValid(floorId)) {
+        return res.status(400).json({
+          Message: "Invalid Floor ID"
+        });
+      }
+
+      // Validate Booths Array
+      if (!Array.isArray(input.booths) || input.booths.length === 0) {
+        return res.status(400).json({
+          Message: "Please provide at least one booth"
+        });
+      }
+
+      if (input.booths.length > 30) {
+        return res.status(400).json({
+          Message: "Maximum 30 booths can be submitted at once"
+        });
+      }
+
+      // Check Floor
+      var floor = await floors.findOne({
+        _id: new ObjectId(floorId)
+      });
+
+      if (!floor) {
+        return res.status(404).json({
+          Message: "Floor not found"
+        });
+      }
+
+      // Check Existing Booth Count
+      var count = await booths.countDocuments({
+        floorId: floor._id
+      });
+
+      if (count + input.booths.length > (floor.maxBooths || 30)) {
+        return res.status(409).json({
+          Message: "Floor booth limit exceeded",
+          RemainingBooths: (floor.maxBooths || 30) - count
+        });
+      }
+
+      // Validate and Prepare Booths
+      var boothNumbers = [];
+      var documents = [];
+      var now = new Date();
+
+      for (var i = 0; i < input.booths.length; i++) {
+        var b = input.booths[i];
+
+        if (
+          !b.boothNumber ||
+          typeof b.boothNumber !== "string" ||
+          !b.boothNumber.trim()
+        ) {
+          return res.status(400).json({
+            Message: "Invalid booth number at index " + i
+          });
+        }
+
+        if (
+          !b.size ||
+          typeof b.size !== "string" ||
+          !b.size.trim()
+        ) {
+          return res.status(400).json({
+            Message: "Invalid booth size at index " + i
+          });
+        }
+
+        var number = b.boothNumber.trim().toUpperCase();
+
+        if (boothNumbers.indexOf(number) !== -1) {
+          return res.status(409).json({
+            Message: "Duplicate booth number in request: " + number
+          });
+        }
+
+        boothNumbers.push(number);
+
+        var price = b.price === undefined ? 0 : b.price;
+
+        if (
+          typeof price !== "number" ||
+          !Number.isFinite(price) ||
+          price < 0
+        ) {
+          return res.status(400).json({
+            Message: "Invalid price for booth " + number
+          });
+        }
+
+        documents.push({
+          floorId: floor._id,
+          boothNumber: number,
+          size: b.size.trim(),
+          price: price,
+          notes: b.notes || "",
+          exhibitorId: null,
+          companyName: null,
+          createdBy: new ObjectId(req.user.id),
+          createdAt: now,
+          updatedAt: now
+        });
+      }
+
+      // Check Existing Booth Numbers
+      var existing = await booths.find({
+        floorId: floor._id,
+        boothNumber: { $in: boothNumbers }
+      }).toArray();
+
+      if (existing.length > 0) {
+        return res.status(409).json({
+          Message: "Some booth numbers already exist",
+          ExistingBooths: existing.map(function (b) {
+            return b.boothNumber;
+          })
+        });
+      }
+
+      // Insert All Booths
+      var result = await booths.insertMany(documents);
+
+      // Update Floor Count
+      await floors.updateOne(
+        { _id: floor._id },
+        {
+          $inc: { boothCount: result.insertedCount },
+          $set: { updatedAt: now }
+        }
+      );
+
+      return res.status(201).json({
+        Message: "Booths created successfully",
+        TotalCreated: result.insertedCount,
+        Booths: documents.map(boothView)
+      });
+
+    } catch (error) {
+      if (error && error.code === 11000) {
+        return res.status(409).json({
+          Message: "One or more booth numbers already exist"
+        });
+      }
+
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.get(
+  "/get-all-booths",
+  auth("Organizer"),
+  async function (req, res) {
+    try {
+
+      // Fetch All Booths
+      var boothRecords = await booths.find({})
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      // Fetch Floor Details for Each Booth
+      var boothList = await Promise.all(
+        boothRecords.map(async function (booth) {
+
+          var floor = await floors.findOne(
+            { _id: booth.floorId },
+            { projection: { floorName: 1 } }
+          );
+
+          return Object.assign(
+            {},
+            boothView(booth),
+            {
+              floorName: floor ? floor.floorName : "Unknown Floor"
+            }
+          );
+        })
+      );
+
+      return res.status(200).json({
+        Message: "All booths fetched successfully",
+        TotalBooths: boothList.length,
+        Booths: boothList
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.get(
+  "/get-booths/:floorId",
+  auth("Organizer"),
+  async function (req, res) {
+    try {
+      var floorId = req.params.floorId;
+
+      // Validate Floor ID
+      if (!ObjectId.isValid(floorId)) {
+        return res.status(400).json({
+          Message: "Invalid Floor ID"
+        });
+      }
+
+      // Check Floor Exists
+      var floor = await floors.findOne({
+        _id: new ObjectId(floorId)
+      });
+
+      if (!floor) {
+        return res.status(404).json({
+          Message: "Floor not found"
+        });
+      }
+
+      // Fetch All Booths of Selected Floor
+      var boothRecords = await booths.find({
+        floorId: floor._id
+      })
+      .sort({ boothNumber: 1 })
+      .toArray();
+
+      // Prepare Booth Response
+      var boothList = boothRecords.map(function (booth) {
+        return boothView(booth);
+      });
+
+      return res.status(200).json({
+        Message: "Booths fetched successfully",
+        Floor: {
+          _id: floor._id,
+          floorName: floor.floorName,
+          maxBooths: floor.maxBooths,
+          boothCount: boothRecords.length
+        },
+        TotalBooths: boothList.length,
+        Booths: boothList
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.get(
+  "/get-booth/:floorId/:boothId",
+  auth("Organizer"),
+  async function (req, res) {
+    try {
+      var floorId = req.params.floorId;
+      var boothId = req.params.boothId;
+
+      // Validate IDs
+      if (
+        !ObjectId.isValid(floorId) ||
+        !ObjectId.isValid(boothId)
+      ) {
+        return res.status(400).json({
+          Message: "Invalid Floor ID or Booth ID"
+        });
+      }
+
+      // Check Floor
+      var floor = await floors.findOne({
+        _id: new ObjectId(floorId)
+      });
+
+      if (!floor) {
+        return res.status(404).json({
+          Message: "Floor not found"
+        });
+      }
+
+      // Find Specific Booth
+      var booth = await booths.findOne({
+        _id: new ObjectId(boothId),
+        floorId: floor._id
+      });
+
+      if (!booth) {
+        return res.status(404).json({
+          Message: "Booth not found in this floor"
+        });
+      }
+
+      return res.status(200).json({
+        Message: "Booth fetched successfully",
+        Floor: {
+          _id: floor._id,
+          floorName: floor.floorName
+        },
+        Booth: boothView(booth)
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.put(
+  "/update-booth/:floorId/:boothId",
+  auth("Organizer"),
+  async function (req, res) {
+    try {
+      var floorId = req.params.floorId;
+      var boothId = req.params.boothId;
+      var input = req.body;
+
+      // Validate IDs
+      if (
+        !ObjectId.isValid(floorId) ||
+        !ObjectId.isValid(boothId)
+      ) {
+        return res.status(400).json({
+          Message: "Invalid Floor ID or Booth ID"
+        });
+      }
+
+      // Validate Booth Number
+      if (
+        !input.boothNumber ||
+        typeof input.boothNumber !== "string" ||
+        !input.boothNumber.trim()
+      ) {
+        return res.status(400).json({
+          Message: "Booth number is required"
+        });
+      }
+
+      // Validate Booth Size
+      if (
+        !input.size ||
+        typeof input.size !== "string" ||
+        !input.size.trim()
+      ) {
+        return res.status(400).json({
+          Message: "Booth size is required"
+        });
+      }
+
+      // Validate Price
+      if (
+        typeof input.price !== "number" ||
+        !Number.isFinite(input.price) ||
+        input.price < 0
+      ) {
+        return res.status(400).json({
+          Message: "Price must be a valid non-negative number"
+        });
+      }
+
+      // Check Floor
+      var floor = await floors.findOne({
+        _id: new ObjectId(floorId)
+      });
+
+      if (!floor) {
+        return res.status(404).json({
+          Message: "Floor not found"
+        });
+      }
+
+      // Check Booth
+      var booth = await booths.findOne({
+        _id: new ObjectId(boothId),
+        floorId: floor._id
+      });
+
+      if (!booth) {
+        return res.status(404).json({
+          Message: "Booth not found in this floor"
+        });
+      }
+
+      var boothNumber = input.boothNumber.trim().toUpperCase();
+
+      // Check Duplicate Booth Number
+      var existingBooth = await booths.findOne({
+        floorId: floor._id,
+        boothNumber: boothNumber,
+        _id: { $ne: booth._id }
+      });
+
+      if (existingBooth) {
+        return res.status(409).json({
+          Message: "Booth number already exists in this floor"
+        });
+      }
+
+      var now = new Date();
+
+      // Update Booth
+      await booths.updateOne(
+        { _id: booth._id },
+        {
+          $set: {
+            boothNumber: boothNumber,
+            size: input.size.trim(),
+            price: input.price,
+            notes: input.notes || "",
+            updatedAt: now
+          }
+        }
+      );
+
+      // Fetch Updated Booth
+      var updatedBooth = await booths.findOne({
+        _id: booth._id
+      });
+
+      return res.status(200).json({
+        Message: "Booth updated successfully",
+        Booth: boothView(updatedBooth)
+      });
+
+    } catch (error) {
+      if (error && error.code === 11000) {
+        return res.status(409).json({
+          Message: "Booth number already exists in this floor"
+        });
+      }
+
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.delete(
+  "/delete-booth/:floorId/:boothId",
+  auth("Organizer"),
+  async function (req, res) {
+    try {
+      var floorId = req.params.floorId;
+      var boothId = req.params.boothId;
+
+      // Validate IDs
+      if (
+        !ObjectId.isValid(floorId) ||
+        !ObjectId.isValid(boothId)
+      ) {
+        return res.status(400).json({
+          Message: "Invalid Floor ID or Booth ID"
+        });
+      }
+
+      // Find Floor
+      var floor = await floors.findOne({
+        _id: new ObjectId(floorId)
+      });
+
+      if (!floor) {
+        return res.status(404).json({
+          Message: "Floor not found"
+        });
+      }
+
+      // Find Booth inside this Floor
+      var booth = await booths.findOne({
+        _id: new ObjectId(boothId),
+        floorId: floor._id
+      });
+
+      if (!booth) {
+        return res.status(404).json({
+          Message: "Booth not found in this floor"
+        });
+      }
+
+      // Prevent deletion if Booth is assigned
+      if (booth.exhibitorId) {
+        return res.status(409).json({
+          Message: "Assigned booth cannot be deleted"
+        });
+      }
+
+      // Delete Booth
+      var result = await booths.deleteOne({
+        _id: booth._id,
+        floorId: floor._id
+      });
+
+      if (result.deletedCount === 0) {
+        return res.status(404).json({
+          Message: "Booth could not be deleted"
+        });
+      }
+
+      // Decrease Floor booth count
+      await floors.updateOne(
+        { _id: floor._id },
+        {
+          $inc: { boothCount: -1 },
+          $set: { updatedAt: new Date() }
+        }
+      );
+
+      return res.status(200).json({
+        Message: "Booth deleted successfully",
+        DeletedBooth: {
+          _id: booth._id,
+          boothNumber: booth.boothNumber,
+          floorId: booth.floorId
+        }
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
+
+// ==========================================
+// BOOTH ALLOCATION MANAGEMENT APIs
+// ==========================================
+
+router.post(
+  "/allocate-booth/:expoId/:boothId",
+  async function (req, res) {
+    try {
+      var expoId = req.params.expoId;
+      var boothId = req.params.boothId;
+
+      // Validate IDs
+      if (
+        !ObjectId.isValid(expoId) ||
+        !ObjectId.isValid(boothId)
+      ) {
+        return res.status(400).json({
+          Message: "Invalid Expo ID or Booth ID"
+        });
+      }
+
+      // Find Expo
+      var expo = await expos.findOne({
+        _id: new ObjectId(expoId)
+      });
+
+      if (!expo) {
+        return res.status(404).json({
+          Message: "Expo not found"
+        });
+      }
+
+      // Find Floor Booth
+      var booth = await booths.findOne({
+        _id: new ObjectId(boothId)
+      });
+
+      if (!booth) {
+        return res.status(404).json({
+          Message: "Booth not found"
+        });
+      }
+
+      // Check if already allocated to this Expo
+      var existingAllocation = await expoBoothAllocations.findOne({
+        expoId: expo._id,
+        boothId: booth._id
+      });
+
+      if (existingAllocation) {
+        return res.status(409).json({
+          Message: "This booth is already allocated to this Expo"
+        });
+      }
+
+      // Check allocations of this booth in other Expos
+      var previousAllocations = await expoBoothAllocations.find({
+        boothId: booth._id
+      }).toArray();
+
+      for (var i = 0; i < previousAllocations.length; i++) {
+        var otherExpo = await expos.findOne({
+          _id: previousAllocations[i].expoId
+        });
+
+        if (!otherExpo) {
+          continue;
+        }
+
+        var currentStart = new Date(expo.startDate);
+        var currentEnd = new Date(expo.endDate);
+
+        var otherStart = new Date(otherExpo.startDate);
+        var otherEnd = new Date(otherExpo.endDate);
+
+        // Check overlapping Expo dates
+        if (
+          currentStart <= otherEnd &&
+          currentEnd >= otherStart
+        ) {
+          return res.status(409).json({
+            Message: "This booth is already allocated to another Expo with overlapping dates",
+            ConflictingExpo: otherExpo.title
+          });
+        }
+      }
+
+      // Create Allocation
+      var now = new Date();
+
+      var allocation = {
+        expoId: expo._id,
+        boothId: booth._id,
+        floorId: booth.floorId,
+
+        boothNumber: booth.boothNumber,
+
+        exhibitorId: null,
+        companyName: null,
+
+        status: "Available",
+
+        allocatedBy: new ObjectId(req.user.id),
+
+        allocatedAt: now,
+        createdAt: now,
+        updatedAt: now
+      };
+
+      var result = await expoBoothAllocations.insertOne(
+        allocation
+      );
+
+      allocation._id = result.insertedId;
+
+      return res.status(201).json({
+        Message: "Booth allocated to Expo successfully",
+        Allocation: allocation
+      });
+
+    } catch (error) {
+      if (error && error.code === 11000) {
+        return res.status(409).json({
+          Message: "This booth is already allocated to this Expo"
+        });
+      }
+
+      return serverError(res, error);
+    }
+  }
+);
+
+// Purpose: Allocate multiple Floor-based booths to one Expo.
+
+router.post(
+  "/allocate-multiple-booths/:expoId",
+  async function (req, res) {
+    try {
+      var expoId = req.params.expoId;
+      var input = req.body;
+
+      // 1. Validate Expo ID
+      if (!ObjectId.isValid(expoId)) {
+        return res.status(400).json({
+          Message: "Invalid Expo ID"
+        });
+      }
+
+      // 2. Validate Booth IDs Array
+      if (
+        !Array.isArray(input.boothIds) ||
+        input.boothIds.length === 0
+      ) {
+        return res.status(400).json({
+          Message: "Please provide at least one Booth ID"
+        });
+      }
+
+      if (input.boothIds.length > 500) {
+        return res.status(400).json({
+          Message: "Maximum 500 booths can be allocated at once"
+        });
+      }
+
+      // 3. Validate every Booth ID
+      for (var i = 0; i < input.boothIds.length; i++) {
+        if (!ObjectId.isValid(input.boothIds[i])) {
+          return res.status(400).json({
+            Message: "Invalid Booth ID at index " + i
+          });
+        }
+      }
+
+      // 4. Convert IDs into ObjectIds
+      var boothIds = input.boothIds.map(function (id) {
+        return new ObjectId(id);
+      });
+
+      // 5. Check Duplicate IDs in Request
+      var uniqueIds = [
+        ...new Set(boothIds.map(function (id) {
+          return id.toString();
+        }))
+      ];
+
+      if (uniqueIds.length !== boothIds.length) {
+        return res.status(409).json({
+          Message: "Duplicate Booth IDs are not allowed"
+        });
+      }
+
+      // 6. Find Expo
+      var expo = await expos.findOne({
+        _id: new ObjectId(expoId)
+      });
+
+      if (!expo) {
+        return res.status(404).json({
+          Message: "Expo not found"
+        });
+      }
+
+      // 7. Validate Expo Dates
+      var expoStart = new Date(expo.startDate);
+      var expoEnd = new Date(expo.endDate);
+
+      if (
+        isNaN(expoStart.getTime()) ||
+        isNaN(expoEnd.getTime()) ||
+        expoEnd <= expoStart
+      ) {
+        return res.status(400).json({
+          Message: "Expo dates are invalid"
+        });
+      }
+
+      // 8. Find All Selected Booths
+      var selectedBooths = await booths.find({
+        _id: { $in: boothIds }
+      }).toArray();
+
+      if (selectedBooths.length !== boothIds.length) {
+        return res.status(404).json({
+          Message: "One or more Booths were not found",
+          FoundBooths: selectedBooths.length,
+          RequestedBooths: boothIds.length
+        });
+      }
+
+      // 9. Check if any Booth is already assigned
+      var assignedBooths = selectedBooths.filter(function (booth) {
+        return booth.exhibitorId;
+      });
+
+      if (assignedBooths.length > 0) {
+        return res.status(409).json({
+          Message: "Some booths are already assigned to exhibitors",
+          BoothNumbers: assignedBooths.map(function (b) {
+            return b.boothNumber;
+          })
+        });
+      }
+
+      // 10. Check Existing Allocations for These Booths
+      var existingAllocations = await expoBoothAllocations.find({
+        boothId: { $in: boothIds }
+      }).toArray();
+
+      var conflicts = [];
+
+      for (var j = 0; j < existingAllocations.length; j++) {
+        var allocation = existingAllocations[j];
+
+        // Same Expo: already allocated
+        if (allocation.expoId.toString() === expo._id.toString()) {
+          conflicts.push({
+            boothNumber: allocation.boothNumber,
+            Reason: "Already allocated to this Expo"
+          });
+
+          continue;
+        }
+
+        // Check other Expo dates
+        var otherExpo = await expos.findOne({
+          _id: allocation.expoId
+        });
+
+        if (!otherExpo) {
+          continue;
+        }
+
+        var otherStart = new Date(otherExpo.startDate);
+        var otherEnd = new Date(otherExpo.endDate);
+
+        // Date overlap check
+        if (
+          expoStart <= otherEnd &&
+          expoEnd >= otherStart
+        ) {
+          conflicts.push({
+            boothNumber: allocation.boothNumber,
+            Reason: "Already allocated to another Expo with overlapping dates"
+          });
+        }
+      }
+
+      // 11. Stop if Any Conflict Exists
+      if (conflicts.length > 0) {
+        return res.status(409).json({
+          Message: "Booth allocation failed due to conflicts",
+          Conflicts: conflicts
+        });
+      }
+
+      // 12. Prepare Allocation Documents
+      var now = new Date();
+
+      var allocationDocuments = selectedBooths.map(function (booth) {
+        return {
+          expoId: expo._id,
+          boothId: booth._id,
+          floorId: booth.floorId,
+          boothNumber: booth.boothNumber,
+          exhibitorId: null,
+          companyName: null,
+          status: "Available",
+          allocatedBy: new ObjectId(req.user.id),
+          allocatedAt: now,
+          createdAt: now,
+          updatedAt: now
+        };
+      });
+
+      // 13. Insert All Allocations
+      await expoBoothAllocations.insertMany(
+        allocationDocuments,
+        { ordered: true }
+      );
+
+      // 14. Success Response
+      return res.status(201).json({
+        Message: "Multiple booths allocated successfully",
+        Expo: {
+          ExpoID: expo._id,
+          Title: expo.title,
+          StartDate: expo.startDate,
+          EndDate: expo.endDate
+        },
+        TotalAllocated: allocationDocuments.length,
+        AllocatedBooths: allocationDocuments
+      });
+
+    } catch (error) {
+      if (error && error.code === 11000) {
+        return res.status(409).json({
+          Message: "One or more booths have already been allocated"
+        });
+      }
+
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.get(
+  "/get-all-allocated-booths",
+  async function (req, res) {
+    try {
+
+      // Fetch All Allocations
+      var allocations = await expoBoothAllocations.find({})
+        .sort({ allocatedAt: -1 })
+        .toArray();
+
+      // Fetch Related Expo, Booth and Floor Details
+      var allocatedBooths = await Promise.all(
+        allocations.map(async function (allocation) {
+
+          var expo = await expos.findOne({
+            _id: allocation.expoId
+          });
+
+          var booth = await booths.findOne({
+            _id: allocation.boothId
+          });
+
+          var floor = await floors.findOne({
+            _id: allocation.floorId
+          });
+
+          return Object.assign({}, allocation, {
+            expoTitle: expo ? expo.title : "Unknown Expo",
+            boothDetails: booth ? boothView(booth) : null,
+            floorName: floor ? floor.floorName : "Unknown Floor"
+          });
+
+        })
+      );
+
+      return res.status(200).json({
+        Message: "All allocated booths fetched successfully",
+        TotalAllocatedBooths: allocatedBooths.length,
+        AllocatedBooths: allocatedBooths
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
+
+router.get(
+  "/get-allocated-booths/:expoId",
+  async function (req, res) {
+    try {
+      var expoId = req.params.expoId;
+
+      // Validate Expo ID
+      if (!ObjectId.isValid(expoId)) {
+        return res.status(400).json({
+          Message: "Invalid Expo ID"
+        });
+      }
+
+      // Check Expo Exists
+      var expo = await expos.findOne({
+        _id: new ObjectId(expoId)
+      });
+
+      if (!expo) {
+        return res.status(404).json({
+          Message: "Expo not found"
+        });
+      }
+
+      // Fetch Allocated Booths
+      var allocations = await expoBoothAllocations.find({
+        expoId: expo._id
+      }).sort({ allocatedAt: -1 }).toArray();
+
+      // Fetch Booth and Floor Details
+      var allocatedBooths = await Promise.all(
+        allocations.map(async function (allocation) {
+
+          var booth = await booths.findOne({
+            _id: allocation.boothId
+          });
+
+          var floor = await floors.findOne({
+            _id: allocation.floorId
+          });
+
+          return Object.assign({}, allocation, {
+            boothDetails: booth ? boothView(booth) : null,
+            floorName: floor ? floor.floorName : "Unknown Floor"
+          });
+        })
+      );
+
+      return res.status(200).json({
+        Message: "Allocated booths fetched successfully",
+        Expo: {
+          _id: expo._id,
+          title: expo.title
+        },
+        TotalAllocatedBooths: allocatedBooths.length,
+        AllocatedBooths: allocatedBooths
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.get(
+  "/get-allocated-booth/:expoId/:boothId",
+  async function (req, res) {
+    try {
+
+      var expoId = req.params.expoId;
+      var boothId = req.params.boothId;
+
+      // Validate IDs
+      if (
+        !ObjectId.isValid(expoId) ||
+        !ObjectId.isValid(boothId)
+      ) {
+        return res.status(400).json({
+          Message: "Invalid Expo ID or Booth ID"
+        });
+      }
+
+      // Check Expo
+      var expo = await expos.findOne({
+        _id: new ObjectId(expoId)
+      });
+
+      if (!expo) {
+        return res.status(404).json({
+          Message: "Expo not found"
+        });
+      }
+
+      // Find Allocation
+      var allocation = await expoBoothAllocations.findOne({
+        expoId: expo._id,
+        boothId: new ObjectId(boothId)
+      });
+
+      if (!allocation) {
+        return res.status(404).json({
+          Message: "This booth is not allocated to this Expo"
+        });
+      }
+
+      // Fetch Booth Details
+      var booth = await booths.findOne({
+        _id: allocation.boothId
+      });
+
+      // Fetch Floor Details
+      var floor = await floors.findOne({
+        _id: allocation.floorId
+      });
+
+      return res.status(200).json({
+        Message: "Allocated booth fetched successfully",
+
+        Expo: {
+          _id: expo._id,
+          title: expo.title
+        },
+
+        Allocation: allocation,
+
+        Booth: booth ? boothView(booth) : null,
+
+        Floor: floor ? {
+          _id: floor._id,
+          floorName: floor.floorName
+        } : null
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.put(
+  "/update-allocated-booth/:expoId/:boothId",
+  async function (req, res) {
+    try {
+
+      var expoId = req.params.expoId;
+      var boothId = req.params.boothId;
+
+      // Validate IDs
+      if (
+        !ObjectId.isValid(expoId) ||
+        !ObjectId.isValid(boothId)
+      ) {
+        return res.status(400).json({
+          Message: "Invalid Expo ID or Booth ID"
+        });
+      }
+
+      // Validate Input
+      var status = req.body.status;
+      var notes = req.body.notes;
+
+      if (
+        status === undefined &&
+        notes === undefined
+      ) {
+        return res.status(400).json({
+          Message: "At least one allocation field is required"
+        });
+      }
+
+      // Allowed Status Values
+      var allowedStatuses = [
+        "Available",
+        "Assigned"
+      ];
+
+      if (
+        status !== undefined &&
+        allowedStatuses.indexOf(status) === -1
+      ) {
+        return res.status(400).json({
+          Message: "Invalid allocation status"
+        });
+      }
+
+      // Check Expo
+      var expo = await expos.findOne({
+        _id: new ObjectId(expoId)
+      });
+
+      if (!expo) {
+        return res.status(404).json({
+          Message: "Expo not found"
+        });
+      }
+
+      // Check Allocation
+      var allocation = await expoBoothAllocations.findOne({
+        expoId: expo._id,
+        boothId: new ObjectId(boothId)
+      });
+
+      if (!allocation) {
+        return res.status(404).json({
+          Message: "Booth is not allocated to this Expo"
+        });
+      }
+
+      // Prevent Manual Status Change
+      if (
+        status !== undefined &&
+        status !== allocation.status
+      ) {
+        return res.status(400).json({
+          Message: "Allocation status is managed through exhibitor booking approval"
+        });
+      }
+
+      // Prepare Update
+      var updateData = {
+        updatedAt: new Date()
+      };
+
+      if (notes !== undefined) {
+        updateData.notes = notes;
+      }
+
+      // Update Allocation
+      var result = await expoBoothAllocations.findOneAndUpdate(
+        {
+          _id: allocation._id
+        },
+        {
+          $set: updateData
+        },
+        {
+          returnDocument: "after"
+        }
+      );
+
+      var updatedAllocation =
+        result && result.value
+          ? result.value
+          : result;
+
+      return res.status(200).json({
+        Message: "Booth allocation updated successfully",
+        Allocation: updatedAllocation
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
+
+
+router.delete(
+  "/delete-allocated-booth/:expoId/:boothId",
+  async function (req, res) {
+    try {
+
+      var expoId = req.params.expoId;
+      var boothId = req.params.boothId;
+
+      // Validate IDs
+      if (
+        !ObjectId.isValid(expoId) ||
+        !ObjectId.isValid(boothId)
+      ) {
+        return res.status(400).json({
+          Message: "Invalid Expo ID or Booth ID"
+        });
+      }
+
+      // Check Expo
+      var expo = await expos.findOne({
+        _id: new ObjectId(expoId)
+      });
+
+      if (!expo) {
+        return res.status(404).json({
+          Message: "Expo not found"
+        });
+      }
+
+      // Find Allocation
+      var allocation = await expoBoothAllocations.findOne({
+        expoId: expo._id,
+        boothId: new ObjectId(boothId)
+      });
+
+      if (!allocation) {
+        return res.status(404).json({
+          Message: "Booth is not allocated to this Expo"
+        });
+      }
+
+      // Prevent deletion if booth is assigned
+      if (
+        allocation.status === "Assigned" ||
+        allocation.exhibitorId
+      ) {
+        return res.status(409).json({
+          Message: "Assigned booth cannot be removed. Remove exhibitor assignment first."
+        });
+      }
+
+      // Check Original Booth Assignment
+      var booth = await booths.findOne({
+        _id: allocation.boothId
+      });
+
+      if (booth && booth.exhibitorId) {
+        return res.status(409).json({
+          Message: "Booth is currently assigned to an exhibitor"
+        });
+      }
+
+      // Delete Allocation Only
+      await expoBoothAllocations.deleteOne({
+        _id: allocation._id
+      });
+
+      return res.status(200).json({
+        Message: "Booth allocation removed successfully",
+        RemovedAllocation: allocation,
+        Note: "Original booth remains available in its floor."
+      });
+
+    } catch (error) {
+      return serverError(res, error);
+    }
+  }
+);
 
 // ---------- List booths of an expo (the floor plan) ----------
 // GET /organizer/expos/:id/booths
@@ -1022,6 +2787,509 @@ var safeEmail = function (to, subject, body) {
   try { Promise.resolve(sendemail(to, subject, body)).catch(function () { }); } catch (e) { }
 };
 
+/* ============================================================
+   ATTENDEE MANAGEMENT APIs
+   All routes are protected by Organizer/Admin authentication
+============================================================ */
+
+// Get All Pending Attendees
+router.get("/pending-attendees", async function (req, res) {
+    try {
+        var data = await users.find(
+            {
+                role: "Attendee",
+                status: "pending"
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        ).sort({ createdAt: -1 }).toArray();
+
+        return res.status(200).json({
+            Message: "Pending attendees fetched successfully",
+            Total: data.length,
+            Data: data
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Get All Active Attendees
+router.get("/attendees", async function (req, res) {
+    try {
+        var data = await users.find(
+            {
+                role: "Attendee",
+                status: "active",
+                emailVerified: true,
+                isSuspended: { $ne: true }
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        ).sort({ createdAt: -1 }).toArray();
+
+        return res.status(200).json({
+            Message: "Attendees fetched successfully",
+            Total: data.length,
+            Data: data
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Get Specific Attendee Profile
+router.get("/attendee-profile/:id", async function (req, res) {
+    try {
+        var attendee = await users.findOne(
+            {
+                _id: new ObjectId(req.params.id),
+                role: "Attendee"
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        );
+
+        if (!attendee) {
+            return res.status(404).json({
+                Message: "Attendee not found"
+            });
+        }
+
+        return res.status(200).json({
+            Message: "Attendee profile fetched successfully",
+            Data: attendee
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Update Specific Attendee
+router.put("/update-attendee/:id", async function (req, res) {
+    try {
+        var allowedFields = [
+            "name",
+            "phone",
+            "city",
+            "address",
+            "bio",
+            "profileImage"
+        ];
+
+        var updateData = {};
+
+        allowedFields.forEach(function (field) {
+            if (req.body[field] !== undefined) {
+                updateData[field] = req.body[field];
+            }
+        });
+
+        if (Object.keys(updateData).length === 0) {
+            return res.status(400).json({
+                Message: "Please provide valid attendee details to update"
+            });
+        }
+
+        updateData.updatedAt = new Date();
+
+        var result = await users.updateOne(
+            {
+                _id: new ObjectId(req.params.id),
+                role: "Attendee"
+            },
+            {
+                $set: updateData
+            }
+        );
+
+        if (result.matchedCount === 0) {
+            return res.status(404).json({
+                Message: "Attendee not found"
+            });
+        }
+
+        var updatedAttendee = await users.findOne(
+            { _id: new ObjectId(req.params.id) },
+            { projection: { password: 0, passwordHash: 0 } }
+        );
+
+        return res.status(200).json({
+            Message: "Attendee updated successfully",
+            Data: updatedAttendee
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Delete Specific Attendee
+router.delete("/delete-attendee/:id", async function (req, res) {
+    try {
+        var attendee = await users.findOne({
+            _id: new ObjectId(req.params.id),
+            role: "Attendee"
+        });
+
+        if (!attendee) {
+            return res.status(404).json({
+                Message: "Attendee not found"
+            });
+        }
+
+        await users.deleteOne({
+            _id: new ObjectId(req.params.id),
+            role: "Attendee"
+        });
+
+        await refreshTokens.deleteMany({
+            userId: attendee._id
+        });
+
+        await otps.deleteMany({
+            email: attendee.email
+        });
+
+        return res.status(200).json({
+            Message: "Attendee deleted successfully"
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Temporarily Suspend Attendee
+router.put("/suspend-attendee/:id", async function (req, res) {
+    try {
+        var reason = req.body.reason;
+
+        if (!reason || typeof reason !== "string" || !reason.trim()) {
+            return res.status(400).json({
+                Message: "Suspension reason is required"
+            });
+        }
+
+        var result = await users.updateOne(
+            {
+                _id: new ObjectId(req.params.id),
+                role: "Attendee",
+                status: "active",
+                emailVerified: true,
+                isSuspended: { $ne: true }
+            },
+            {
+                $set: {
+                    isSuspended: true,
+                    suspensionReason: reason.trim(),
+                    suspendedAt: new Date()
+                }
+            }
+        );
+
+        if (result.matchedCount === 0) {
+            var attendee = await users.findOne({
+                _id: new ObjectId(req.params.id),
+                role: "Attendee"
+            });
+
+            if (!attendee) {
+                return res.status(404).json({
+                    Message: "Attendee not found"
+                });
+            }
+
+            return res.status(400).json({
+                Message: "Attendee is not active or is already suspended"
+            });
+        }
+
+        return res.status(200).json({
+            Message: "Attendee suspended successfully"
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Get All Suspended Attendees
+router.get("/suspended-attendees", async function (req, res) {
+    try {
+        var data = await users.find(
+            {
+                role: "Attendee",
+                isSuspended: true
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        ).sort({ suspendedAt: -1 }).toArray();
+
+        return res.status(200).json({
+            Message: "Suspended attendees fetched successfully",
+            Total: data.length,
+            Data: data
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Get Specific Suspended Attendee Profile
+router.get("/suspended-attendee-profile/:id", async function (req, res) {
+    try {
+        var attendee = await users.findOne(
+            {
+                _id: new ObjectId(req.params.id),
+                role: "Attendee",
+                isSuspended: true
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        );
+
+        if (!attendee) {
+            return res.status(404).json({
+                Message: "Suspended attendee not found"
+            });
+        }
+
+        return res.status(200).json({
+            Message: "Suspended attendee profile fetched successfully",
+            Data: attendee
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Reactivate Suspended Attendee
+router.put("/reactivate-attendee/:id", async function (req, res) {
+    try {
+        var attendee = await users.findOne({
+            _id: new ObjectId(req.params.id),
+            role: "Attendee"
+        });
+
+        if (!attendee) {
+            return res.status(404).json({
+                Message: "Attendee not found"
+            });
+        }
+
+        if (!attendee.emailVerified || attendee.status !== "active") {
+            return res.status(400).json({
+                Message: "Attendee email must be verified and account must be active"
+            });
+        }
+
+        if (attendee.isSuspended !== true) {
+            return res.status(400).json({
+                Message: "Attendee is not suspended"
+            });
+        }
+
+        await users.updateOne(
+            {
+                _id: attendee._id,
+                role: "Attendee",
+                isSuspended: true
+            },
+            {
+                $set: {
+                    isSuspended: false,
+                    reactivatedAt: new Date()
+                },
+                $unset: {
+                    suspensionReason: "",
+                    suspendedAt: ""
+                }
+            }
+        );
+
+        return res.status(200).json({
+            Message: "Attendee reactivated successfully"
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Get All Reactivated Attendees
+router.get("/reactivated-attendees", async function (req, res) {
+    try {
+        var data = await users.find(
+            {
+                role: "Attendee",
+                reactivatedAt: { $exists: true },
+                isSuspended: false
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        ).sort({ reactivatedAt: -1 }).toArray();
+
+        return res.status(200).json({
+            Message: "Reactivated attendees fetched successfully",
+            Total: data.length,
+            Data: data
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Get Specific Reactivated Attendee Profile
+router.get("/reactivated-attendee-profile/:id", async function (req, res) {
+    try {
+        var attendee = await users.findOne(
+            {
+                _id: new ObjectId(req.params.id),
+                role: "Attendee",
+                reactivatedAt: { $exists: true },
+                isSuspended: false
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        );
+
+        if (!attendee) {
+            return res.status(404).json({
+                Message: "Reactivated attendee not found"
+            });
+        }
+
+        return res.status(200).json({
+            Message: "Reactivated attendee profile fetched successfully",
+            Data: attendee
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+//  Get Active Attendees Account List
+router.get("/activate-attendees-account-list", async function (req, res) {
+    try {
+        var data = await users.find(
+            {
+                role: "Attendee",
+                status: "active",
+                emailVerified: true,
+                isSuspended: { $ne: true }
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        ).sort({ createdAt: -1 }).toArray();
+
+        return res.status(200).json({
+            Message: "Active attendee accounts fetched successfully",
+            Total: data.length,
+            Data: data
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Get Deactivated Attendees Account List
+router.get("/deactivate-attendees-account-list", async function (req, res) {
+    try {
+        var data = await users.find(
+            {
+                role: "Attendee",
+                $or: [
+                    { status: "inactive" },
+                    { isDeactivated: true }
+                ]
+            },
+            {
+                projection: { password: 0, passwordHash: 0 }
+            }
+        ).sort({ updatedAt: -1 }).toArray();
+
+        return res.status(200).json({
+            Message: "Deactivated attendee accounts fetched successfully",
+            Total: data.length,
+            Data: data
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+
+// Attendee Summary
+router.get("/attendee-summary", async function (req, res) {
+    try {
+        var total = await users.countDocuments({
+            role: "Attendee"
+        });
+
+        var pending = await users.countDocuments({
+            role: "Attendee",
+            status: "pending"
+        });
+
+        var active = await users.countDocuments({
+            role: "Attendee",
+            status: "active",
+            emailVerified: true,
+            isSuspended: { $ne: true }
+        });
+
+        var suspended = await users.countDocuments({
+            role: "Attendee",
+            isSuspended: true
+        });
+
+        var reactivated = await users.countDocuments({
+            role: "Attendee",
+            reactivatedAt: { $exists: true },
+            isSuspended: false
+        });
+
+        var deactivated = await users.countDocuments({
+            role: "Attendee",
+            $or: [
+                { status: "inactive" },
+                { isDeactivated: true }
+            ]
+        });
+
+        return res.status(200).json({
+            Message: "Attendee summary fetched successfully",
+            Data: {
+                totalAttendees: total,
+                pendingAttendees: pending,
+                activeAttendees: active,
+                suspendedAttendees: suspended,
+                reactivatedAttendees: reactivated,
+                deactivatedAttendees: deactivated
+            }
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
 // ==========================================
 // EXHIBITOR APPROVAL APIs (become an Exhibitor)
 // ==========================================
@@ -1081,16 +3349,467 @@ async function reviewApplication(req, res, newStatus) {
     return serverError(res, error);
   }
 }
-// PATCH /organizer/exhibitor-applications/:requestId/approve
-// API Name : Approve Exhibitor Application
-// Purpose  : Approves a pending request, sets the user's role to Exhibitor and emails the user.
-// Role     : Organizer / Admin (Bearer token)
-router.patch("/exhibitor-applications/:requestId/approve", function (req, res) { return reviewApplication(req, res, "approved"); });
-// PATCH /organizer/exhibitor-applications/:requestId/reject
-// API Name : Reject Exhibitor Application
-// Purpose  : Rejects a pending request and emails the user.
-// Role     : Organizer / Admin (Bearer token)
-router.patch("/exhibitor-applications/:requestId/reject", function (req, res) { return reviewApplication(req, res, "rejected"); });
+
+// Purpose  : Approves a pending exhibitor request and emails the user.
+
+router.put("/approve-exhibitor/:requestId", function (req, res) {
+    return reviewApplication(req, res, "approved");
+});
+
+// Purpose  : Rejects a pending exhibitor request and emails the user.
+
+router.put("/reject-exhibitor/:requestId", function (req, res) {
+    return reviewApplication(req, res, "rejected");
+});
+
+
+// Purpose  : Changes an existing Exhibitor's role back to Attendee.
+
+router.put("/exhibitor-to-attendee/:userId", async function (req, res) {
+    try {
+        const { userId } = req.params;
+
+        if (!ObjectId.isValid(userId)) {
+            return res.status(400).json({
+                Message: "Invalid user ID"
+            });
+        }
+
+        const users = db.collection("users");
+
+        const user = await users.findOne({
+            _id: new ObjectId(userId)
+        });
+
+        if (!user) {
+            return res.status(404).json({
+                Message: "User not found"
+            });
+        }
+
+        if (user.role !== "Exhibitor") {
+            return res.status(400).json({
+                Message: "User is not an Exhibitor"
+            });
+        }
+
+        await users.updateOne(
+            { _id: new ObjectId(userId) },
+            {
+                $set: {
+                    role: "Attendee",
+                    updatedAt: new Date()
+                },
+                $unset: {
+                    companyName: ""
+                }
+            }
+        );
+
+        return res.status(200).json({
+            Message: "Exhibitor successfully converted to Attendee"
+        });
+
+    } catch (error) {
+        console.error("Convert Exhibitor Error:", error);
+
+        return res.status(500).json({
+            Message: "Internal server error"
+        });
+    }
+});
+
+
+// Purpose  : Converts an existing Attendee into an Exhibitor.
+
+router.put("/attendee-to-exhibitor/:userId", async function (req, res) {
+    try {
+        const { userId } = req.params;
+
+        if (!ObjectId.isValid(userId)) {
+            return res.status(400).json({
+                Message: "Invalid user ID"
+            });
+        }
+
+        const users = db.collection("users");
+
+        const user = await users.findOne({
+            _id: new ObjectId(userId)
+        });
+
+        if (!user) {
+            return res.status(404).json({
+                Message: "User not found"
+            });
+        }
+
+        if (user.role !== "Attendee") {
+            return res.status(400).json({
+                Message: "User is not an Attendee"
+            });
+        }
+
+        const { companyName } = req.body;
+
+        if (!companyName || !companyName.trim()) {
+            return res.status(400).json({
+                Message: "Company name is required"
+            });
+        }
+
+        await users.updateOne(
+            { _id: new ObjectId(userId) },
+            {
+                $set: {
+                    role: "Exhibitor",
+                    companyName: companyName.trim(),
+                    updatedAt: new Date()
+                }
+            }
+        );
+
+        return res.status(200).json({
+            Message: "Attendee successfully converted to Exhibitor"
+        });
+
+    } catch (error) {
+        console.error("Convert Attendee Error:", error);
+
+        return res.status(500).json({
+            Message: "Internal server error"
+        });
+    }
+});
+
+// Purpose  : Permanently deletes an Exhibitor account.
+
+router.delete("/delete-exhibitor/:userId", async function (req, res) {
+    try {
+        const { userId } = req.params;
+
+        if (!ObjectId.isValid(userId)) {
+            return res.status(400).json({
+                Message: "Invalid user ID"
+            });
+        }
+
+        const users = db.collection("users");
+        const exhibitorRequests = db.collection("exhibitor_requests");
+
+        const user = await users.findOne({
+            _id: new ObjectId(userId)
+        });
+
+        if (!user) {
+            return res.status(404).json({
+                Message: "Exhibitor not found"
+            });
+        }
+
+        if (user.role !== "Exhibitor") {
+            return res.status(400).json({
+                Message: "This user is not an Exhibitor"
+            });
+        }
+
+        await users.deleteOne({
+            _id: new ObjectId(userId)
+        });
+
+        await exhibitorRequests.deleteMany({
+            userId: new ObjectId(userId)
+        });
+
+        return res.status(200).json({
+            Message: "Exhibitor account permanently deleted successfully"
+        });
+
+    } catch (error) {
+        console.error("Delete Exhibitor Error:", error);
+
+        return res.status(500).json({
+            Message: "Internal server error"
+        });
+    }
+});
+
+// Purpose  : Fetch all exhibitor applications waiting for approval.
+
+router.get("/pending-exhibitor-requests", async function (req, res) {
+    try {
+        const requests = await db.collection("exhibitor_requests")
+            .find({ status: "pending" })
+            .sort({ createdAt: -1 })
+            .toArray();
+
+        return res.status(200).json({
+            Message: "Pending exhibitor requests fetched successfully",
+            Total: requests.length,
+            Data: requests
+        });
+
+    } catch (error) {
+        console.error("Pending Requests Error:", error);
+
+        return res.status(500).json({
+            Message: "Internal server error"
+        });
+    }
+});
+
+// Purpose  : Fetch all approved exhibitor applications.
+
+router.get("/approved-exhibitor-requests", async function (req, res) {
+    try {
+        const requests = await db.collection("exhibitor_requests")
+            .find({ status: "approved" })
+            .sort({ createdAt: -1 })
+            .toArray();
+
+        return res.status(200).json({
+            Message: "Approved exhibitor requests fetched successfully",
+            Total: requests.length,
+            Data: requests
+        });
+
+    } catch (error) {
+        console.error("Approved Requests Error:", error);
+
+        return res.status(500).json({
+            Message: "Internal server error"
+        });
+    }
+});
+
+// Purpose  : Fetch all rejected exhibitor applications.
+
+router.get("/rejected-exhibitor-requests", async function (req, res) {
+    try {
+        const requests = await db.collection("exhibitor_requests")
+            .find({ status: "rejected" })
+            .sort({ createdAt: -1 })
+            .toArray();
+
+        return res.status(200).json({
+            Message: "Rejected exhibitor requests fetched successfully",
+            Total: requests.length,
+            Data: requests
+        });
+
+    } catch (error) {
+        console.error("Rejected Requests Error:", error);
+
+        return res.status(500).json({
+            Message: "Internal server error"
+        });
+    }
+});
+
+// Purpose  : Temporarily suspends an exhibitor account.
+
+router.put("/suspend-exhibitor/:userId", async function (req, res) {
+    try {
+        const { userId } = req.params;
+        const { reason } = req.body;
+
+        if (!ObjectId.isValid(userId)) {
+            return res.status(400).json({
+                Message: "Invalid user ID"
+            });
+        }
+
+        if (!reason || typeof reason !== "string" || !reason.trim()) {
+            return res.status(400).json({
+                Message: "Suspension reason is required"
+            });
+        }
+
+        const users = db.collection("users");
+
+        const result = await users.updateOne(
+            {
+                _id: new ObjectId(userId),
+                role: "Exhibitor",
+                isSuspended: { $ne: true }
+            },
+            {
+                $set: {
+                    isSuspended: true,
+                    suspensionReason: reason.trim(),
+                    suspendedAt: new Date()
+                }
+            }
+        );
+
+        if (result.matchedCount === 0) {
+            const user = await users.findOne({
+                _id: new ObjectId(userId)
+            });
+
+            if (!user) {
+                return res.status(404).json({
+                    Message: "User not found"
+                });
+            }
+
+            if (user.role !== "Exhibitor") {
+                return res.status(400).json({
+                    Message: "User is not an Exhibitor"
+                });
+            }
+
+            return res.status(400).json({
+                Message: "Exhibitor account is already suspended"
+            });
+        }
+
+        return res.status(200).json({
+            Message: "Exhibitor account suspended successfully"
+        });
+
+    } catch (error) {
+        console.error("Suspend Exhibitor Error:", error);
+
+        return res.status(500).json({
+            Message: "Internal server error"
+        });
+    }
+});
+
+// Get All Suspended Exhibitors
+
+router.get("/suspended-exhibitors", async function (req, res) {
+  try {
+    await ready;
+
+    var suspendedExhibitors = await users.find(
+      {
+        role: "Exhibitor",
+        isSuspended: true
+      },
+      {
+        projection: {
+          password: 0,
+          passwordHash: 0
+        }
+      }
+    ).sort({ createdAt: -1 }).toArray();
+
+    return res.status(200).json({
+      Message: "Suspended Exhibitors fetched successfully",
+      Total: suspendedExhibitors.length,
+      Data: suspendedExhibitors
+    });
+
+  } catch (error) {
+    console.log("Get Suspended Exhibitors Error:", error);
+
+    return res.status(500).json({
+      Message: "Internal Server Error"
+    });
+  }
+});
+
+// Purpose  : Reactivates a previously suspended exhibitor account.
+
+router.put("/reactivate-exhibitor/:userId", async function (req, res) {
+    try {
+        const { userId } = req.params;
+
+        if (!ObjectId.isValid(userId)) {
+            return res.status(400).json({
+                Message: "Invalid user ID"
+            });
+        }
+
+        const users = db.collection("users");
+
+        const result = await users.updateOne(
+            {
+                _id: new ObjectId(userId),
+                role: "Exhibitor",
+                isSuspended: true
+            },
+            {
+                $set: {
+                    isSuspended: false,
+                    reactivatedAt: new Date()
+                },
+                $unset: {
+                    suspensionReason: "",
+                    suspendedAt: ""
+                }
+            }
+        );
+
+        if (result.matchedCount === 0) {
+            const user = await users.findOne({
+                _id: new ObjectId(userId)
+            });
+
+            if (!user) {
+                return res.status(404).json({
+                    Message: "User not found"
+                });
+            }
+
+            if (user.role !== "Exhibitor") {
+                return res.status(400).json({
+                    Message: "User is not an Exhibitor"
+                });
+            }
+
+            return res.status(400).json({
+                Message: "Exhibitor account is not suspended"
+            });
+        }
+
+        return res.status(200).json({
+            Message: "Exhibitor account reactivated successfully"
+        });
+
+    } catch (error) {
+        console.error("Reactivate Exhibitor Error:", error);
+
+        return res.status(500).json({
+            Message: "Internal server error"
+        });
+    }
+});
+
+
+router.get("/reactivated-exhibitors", async function (req, res) {
+  try {
+    await ready;
+
+    var reactivatedExhibitors = await users.find(
+      {
+        role: "Exhibitor",
+        isSuspended: false
+      },
+      {
+        projection: {
+          password: 0,
+          passwordHash: 0
+        }
+      }
+    ).sort({ createdAt: -1 }).toArray();
+
+    return res.status(200).json({
+      Message: "Reactivated Exhibitors fetched successfully",
+      Total: reactivatedExhibitors.length,
+      Data: reactivatedExhibitors
+    });
+
+  } catch (error) {
+    console.log("Get Reactivated Exhibitors Error:", error);
+
+    return res.status(500).json({
+      Message: "Internal Server Error"
+    });
+  }
+});
 
 // ==========================================
 // EXPO APPLICATION APIs (Exhibitors applying for an expo)
@@ -1216,7 +3935,7 @@ router.get("/expo-applications/:applicationId/documents/:docId", async function 
 // API Name : Exhibitor Details
 // Purpose  : One Exhibitor: profile, application history and booths in all expos.
 // Role     : Organizer / Admin (Bearer token)
-router.get("/exhibitors/:exhibitorId", async function (req, res) {
+router.get("/exhibitor-profile/:exhibitorId", async function (req, res) {
   try {
     var uid = new ObjectId(req.params.exhibitorId);
     var user = await users.findOne(
