@@ -40,6 +40,14 @@ server.use('/exhibitor', exhibitorapis);
 // Attendee Routes
 server.use('/attendee', attendeeapis);
 
+// Home Route - Check Backend Status
+server.get("/", function (req, res) {
+    res.json({
+        Message: "EventSphere Backend is Running",
+        Status: "Success"
+    });
+});
+
 // 404 - Unknown Route
 server.use(function (req, res) {
     res.status(404).json({
