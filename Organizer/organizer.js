@@ -16,6 +16,7 @@ var { MongoClient, ObjectId } = require("mongodb");
 var { auth } = require("../Authentication & Authorization/auth");
 var path = require("path");
 var sendemail = require("../Services/emailservice");
+var crypto = require("crypto");
 var multer = require("multer");
 var cloudinary = require("cloudinary").v2;
 require("dotenv").config();
@@ -437,11 +438,25 @@ router.get("/expos", async function (req, res) {
   }
 });
 
-// ---------- One expo (with counts) ----------
-// GET /organizer/expos/:id
-// API Name : Get Expo
+// Fetch Draft APIs
+router.get("/draft-expos", async function (req, res) {
+  try {
+    var list = await expos.find({ status: "draft" })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    return res.status(200).json({
+      Message: "Draft expos fetched successfully",
+      Total: list.length,
+      Expos: list
+    });
+
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
+
 // Purpose  : Returns one expo with booth, assigned-booth and session counts.
-// Role     : Organizer / Admin (Bearer token)
 router.get("/expo/:id", withExpo, async function (req, res) {
   try {
     var counts = await Promise.all([
@@ -455,12 +470,7 @@ router.get("/expo/:id", withExpo, async function (req, res) {
   }
 });
 
-// ---------- Edit expo (send only the fields that change) ----------
-// PATCH /organizer/expos/:id
-// API Name : Update Expo
 // Purpose  : Edits expo fields; checks existing sessions and booths still fit the new dates / floor plan.
-// Role     : Organizer / Admin (Bearer token)
-
 
 router.put(
   "/update-expo/:id",
@@ -580,14 +590,65 @@ router.put(
   }
 );
 
+// Published Expo
+router.put("/publish-expo/:id/", async function (req, res) {
+  try {
+    var expoId = req.params.id;
 
+    if (!ObjectId.isValid(expoId)) {
+      return res.status(400).json({
+        Message: "Invalid Expo ID"
+      });
+    }
 
+    var result = await expos.updateOne(
+      {
+        _id: new ObjectId(expoId),
+        status: "draft"
+      },
+      {
+        $set: {
+          status: "published",
+          publishedAt: new Date(),
+          updatedAt: new Date()
+        }
+      }
+    );
 
-// ---------- Delete expo (archive if it has data, otherwise delete) ----------
-// DELETE /organizer/expos/:id
-// API Name : Delete / Archive Expo
+    if (result.matchedCount === 0) {
+      return res.status(404).json({
+        Message: "Draft expo not found or already published"
+      });
+    }
+
+    return res.status(200).json({
+      Message: "Expo published successfully"
+    });
+
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
+
+// Fetch Published APIs
+router.get("/published-expos", async function (req, res) {
+  try {
+    var list = await expos.find({ status: "published" })
+      .sort({ publishedAt: -1 })
+      .toArray();
+
+    return res.status(200).json({
+      Message: "Published expos fetched successfully",
+      Total: list.length,
+      Expos: list
+    });
+
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
+
 // Purpose  : Archives the expo (status 'cancelled') if it has data, otherwise deletes it with its booths and sessions.
-// Role     : Organizer / Admin (Bearer token)
 router.delete("/delete-expo/:id", withExpo, async function (req, res) {
   try {
     var expoId = req.expo._id;
@@ -3811,162 +3872,786 @@ router.get("/reactivated-exhibitors", async function (req, res) {
   }
 });
 
-// ==========================================
-// EXPO APPLICATION APIs (Exhibitors applying for an expo)
-// ==========================================
 
-/* ================= EXPO APPLICATIONS (exhibitors applying for an expo) ================= */
-// Folder where exhibitor.js saves the application documents (same folder, private)
-var EXHIBITOR_DOC_DIR = path.join(__dirname, "..", "uploads", "exhibitor-docs");
+/* ============================================================
+   EXPO APPLICATION MANAGEMENT
+   ============================================================ */
 
-var expoApplicationQuerySchema = z.object(Object.assign({}, pageFields, {
-  status: z.enum(APPLICATION_STATUSES).optional(),
-  expoId: z.string().regex(OID_RE, "Invalid expoId").optional(),
-}));
 
-// ---------- List expo applications (?expoId=...&status=pending&page=1&limit=20) ----------
-// GET /organizer/expo-applications
-// API Name : List Expo Applications
-// Purpose  : Lists Exhibitor applications for expos (?expoId=&status=&page=&limit=).
-// Role     : Organizer / Admin (Bearer token)
+/* ============================================================
+   LIST EXPO APPLICATIONS
+    ============================================================ */
+
 router.get("/expo-applications", async function (req, res) {
   try {
-    var q = parseQuery(expoApplicationQuerySchema, req, res);
-    if (!q) return;
+    var page = parseInt(req.query.page) || 1;
+    var limit = parseInt(req.query.limit) || 20;
+
+    page = Math.max(1, page);
+    limit = Math.min(100, Math.max(1, limit));
+
     var match = {};
-    if (q.status) match.status = q.status;
-    if (q.expoId) match.expoId = new ObjectId(q.expoId);
-    var r = await Promise.all([
-      expoApps.countDocuments(match),
-      expoApps.aggregate([
-        { $match: match },
-        { $sort: { createdAt: -1 } },
-        { $skip: (q.page - 1) * q.limit },
-        { $limit: q.limit },
-        { $lookup: { from: "users", localField: "userId", foreignField: "_id", as: "user" } },
-        { $unwind: { path: "$user", preserveNullAndEmptyArrays: true } },
-        { $lookup: { from: "expos", localField: "expoId", foreignField: "_id", as: "expo" } },
-        { $unwind: { path: "$expo", preserveNullAndEmptyArrays: true } },
-        {
-          $project: {                                       // password and stored file names are never returned
-            companyName: 1, message: 1, status: 1, createdAt: 1, reviewedAt: 1, userId: 1, expoId: 1,
-            name: "$user.name", email: "$user.email", expoTitle: "$expo.title",
-            documents: {
-              $map: {
-                input: { $ifNull: ["$documents", []] }, as: "d",
-                in: { id: "$$d._id", originalName: "$$d.originalName", mime: "$$d.mime", size: "$$d.size", uploadedAt: "$$d.uploadedAt" },
-              },
-            },
-          },
-        },
-      ]).toArray(),
-    ]);
-    return res.json({ Page: q.page, Limit: q.limit, Total: r[0], Applications: r[1] });
-  } catch (error) {
-    return serverError(res, error);
-  }
-});
 
-// ---------- Approve or reject an expo application (shared code) ----------
-async function reviewExpoApplication(req, res, newStatus) {
-  try {
-    // only a pending application can be reviewed (safe if two admins click together)
-    var doc = unwrap(await expoApps.findOneAndUpdate(
-      { _id: new ObjectId(req.params.applicationId), status: "pending" },
-      { $set: { status: newStatus, reviewedBy: new ObjectId(req.user.id), reviewedAt: new Date(), updatedAt: new Date() } },
-      { returnDocument: "after" }
-    ));
-    if (!doc) return res.status(404).json({ Message: "Pending application not found" });
+    if (req.query.expoId) {
+      if (!ObjectId.isValid(req.query.expoId)) {
+        return res.status(400).json({ Message: "Invalid Expo ID" });
+      }
 
-    var r = await Promise.all([
-      users.findOne({ _id: doc.userId }, { projection: { email: 1 } }),
-      expos.findOne({ _id: doc.expoId }, { projection: { title: 1 } }),
-    ]);
-    if (r[0]) {
-      safeEmail(r[0].email, "Expo Application " + newStatus,
-        "Your application for the expo \"" + (r[1] ? r[1].title : "") + "\" has been " + newStatus + ".");
+      match.expoId = new ObjectId(req.query.expoId);
     }
-    
-    return res.json({ Message: "Application " + newStatus, Status: newStatus });
-  } catch (error) {
-    return serverError(res, error);
-  }
-}
-// PATCH /organizer/expo-applications/:applicationId/approve
-// API Name : Approve Expo Application
-// Purpose  : Approves a pending expo application and emails the Exhibitor.
-// Role     : Organizer / Admin (Bearer token)
-router.patch("/expo-applications/:applicationId/approve", function (req, res) { return reviewExpoApplication(req, res, "approved"); });
-// PATCH /organizer/expo-applications/:applicationId/reject
-// API Name : Reject Expo Application
-// Purpose  : Rejects a pending expo application and emails the Exhibitor.
-// Role     : Organizer / Admin (Bearer token)
-router.patch("/expo-applications/:applicationId/reject", function (req, res) { return reviewExpoApplication(req, res, "rejected"); });
 
-// ---------- Download one document of an application ----------
-// GET /organizer/expo-applications/:applicationId/documents/:docId
-// API Name : Download Application Document
-// Purpose  : Downloads one document uploaded with an expo application.
-// Role     : Organizer / Admin (Bearer token)
-router.get("/expo-applications/:applicationId/documents/:docId", async function (req, res) {
-  try {
-    var app = await expoApps.findOne({ _id: new ObjectId(req.params.applicationId) }, { projection: { documents: 1 } });
-    if (!app) return res.status(404).json({ Message: "Application not found" });
-    var d = (app.documents || []).find(function (x) { return String(x._id) === req.params.docId; });
-    if (!d) return res.status(404).json({ Message: "Document not found" });
-    var file = path.join(EXHIBITOR_DOC_DIR, path.basename(d.storedName));    // basename keeps the path inside the folder
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    return res.download(file, d.originalName, function (err) {
-      if (err && !res.headersSent) res.status(404).json({ Message: "File not found" });
+    if (req.query.status) {
+      var allowedStatuses = ["pending", "approved", "rejected", "withdrawn"];
+
+      if (!allowedStatuses.includes(req.query.status)) {
+        return res.status(400).json({ Message: "Invalid application status" });
+      }
+
+      match.status = req.query.status;
+    }
+
+    var total = await expoApps.countDocuments(match);
+
+    var applications = await expoApps.aggregate([
+      { $match: match },
+      { $sort: { createdAt: -1 } },
+      { $skip: (page - 1) * limit },
+      { $limit: limit },
+
+      {
+        $lookup: {
+          from: "users",
+          localField: "userId",
+          foreignField: "_id",
+          as: "user"
+        }
+      },
+      { $unwind: { path: "$user", preserveNullAndEmptyArrays: true } },
+
+      {
+        $lookup: {
+          from: "expos",
+          localField: "expoId",
+          foreignField: "_id",
+          as: "expo"
+        }
+      },
+      { $unwind: { path: "$expo", preserveNullAndEmptyArrays: true } },
+
+      {
+        $project: {
+          userId: 1,
+          expoId: 1,
+          boothId: 1,
+          boothNumber: 1,
+          companyName: 1,
+          message: 1,
+          status: 1,
+          createdAt: 1,
+          reviewedAt: 1,
+          reviewedBy: 1,
+          pass: 1,
+
+          name: "$user.name",
+          email: "$user.email",
+          expoTitle: "$expo.title",
+          startDate: "$expo.startDate",
+          endDate: "$expo.endDate",
+          location: "$expo.location",
+
+          documents: {
+            $map: {
+              input: { $ifNull: ["$documents", []] },
+              as: "d",
+              in: {
+                id: "$$d._id",
+                originalName: "$$d.originalName",
+                mime: "$$d.mime",
+                size: "$$d.size",
+                uploadedAt: "$$d.uploadedAt"
+              }
+            }
+          }
+        }
+      }
+    ]).toArray();
+
+    return res.json({
+      Page: page,
+      Limit: limit,
+      Total: total,
+      Applications: applications
     });
+
   } catch (error) {
     return serverError(res, error);
   }
 });
 
-// ==========================================
-// EXHIBITOR DETAILS & REMOVAL APIs
-// ==========================================
 
-/* ================= EXHIBITOR DETAILS + REMOVE (tracker 22, 26) ================= */
+/* ============================================================
+   LIST APPROVED APPLICATIONS
+   ============================================================ */
+// GET /organizer/approved-expo-applications
 
-// ---------- One exhibitor: profile, application history, booths in all expos ----------
-// GET /organizer/exhibitors/:exhibitorId
-// API Name : Exhibitor Details
-// Purpose  : One Exhibitor: profile, application history and booths in all expos.
-// Role     : Organizer / Admin (Bearer token)
-router.get("/exhibitor-profile/:exhibitorId", async function (req, res) {
+router.get("/approved-expo-applications", async function (req, res) {
   try {
-    var uid = new ObjectId(req.params.exhibitorId);
-    var user = await users.findOne(
-      { _id: uid, role: "Exhibitor" },
-      { projection: { password: 0, failedAttempts: 0, lockUntil: 0 } }     // never return the password
-    );
-    if (!user) return res.status(404).json({ Message: "Exhibitor not found" });
+    var page = Math.max(1, parseInt(req.query.page) || 1);
+    var limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
 
-    var r = await Promise.all([
-      exhibitorReqs.find({ userId: uid }).sort({ createdAt: -1 }).limit(20).toArray(),
-      booths.aggregate([
-        { $match: { exhibitorId: uid } },
-        { $limit: 100 },
-        { $lookup: { from: "expos", localField: "expoId", foreignField: "_id", as: "expo" } },
-        { $unwind: { path: "$expo", preserveNullAndEmptyArrays: true } },
-        { $project: { boothNumber: 1, size: 1, expoId: 1, expoTitle: "$expo.title" } },
-      ]).toArray(),
-    ]);
-    return res.json({ Exhibitor: user, Applications: r[0], Booths: r[1] });
+    var match = { status: "approved" };
+
+    if (req.query.expoId) {
+      if (!ObjectId.isValid(req.query.expoId)) {
+        return res.status(400).json({
+          Message: "Invalid Expo ID"
+        });
+      }
+
+      match.expoId = new ObjectId(req.query.expoId);
+    }
+
+    var applications = await expoApps.aggregate([
+      { $match: match },
+
+      {
+        $lookup: {
+          from: "expos",
+          localField: "expoId",
+          foreignField: "_id",
+          as: "expo"
+        }
+      },
+      { $unwind: "$expo" },
+
+      { $sort: { reviewedAt: -1 } },
+
+      {
+        $facet: {
+          Data: [
+            { $skip: (page - 1) * limit },
+            { $limit: limit },
+
+            {
+              $lookup: {
+                from: "users",
+                localField: "userId",
+                foreignField: "_id",
+                as: "user"
+              }
+            },
+            {
+              $unwind: {
+                path: "$user",
+                preserveNullAndEmptyArrays: true
+              }
+            },
+
+            {
+              $project: {
+                _id: 1,
+                userId: 1,
+                expoId: 1,
+                companyName: 1,
+                boothNumber: 1,
+                status: 1,
+                reviewedAt: 1,
+                pass: { $ifNull: ["$pass", null] },
+                name: "$user.name",
+                email: "$user.email",
+                expoTitle: "$expo.title",
+                startDate: "$expo.startDate",
+                endDate: "$expo.endDate",
+                location: "$expo.location"
+              }
+            }
+          ],
+
+          Total: [
+            { $count: "count" }
+          ]
+        }
+      }
+    ]).toArray();
+
+    var result = applications[0];
+
+    return res.json({
+      Page: page,
+      Limit: limit,
+      Total: result.Total[0]?.count || 0,
+      Applications: result.Data
+    });
+
   } catch (error) {
     return serverError(res, error);
   }
 });
 
-// ---------- Remove an exhibitor from ONE expo ----------
 
-// DELETE /organizer/expos/:id/exhibitors/:exhibitorId
-// API Name : Remove Exhibitor From Expo
-// Purpose  : Frees every booth the Exhibitor holds in this expo.
-// Role     : Organizer / Admin (Bearer token)
-router.delete("/expos/:id/exhibitors/:exhibitorId", withExpo, async function (req, res) {
+/* ============================================================
+   LIST REJECTED APPLICATIONS
+  ============================================================ */
+
+router.get("/rejected-expo-applications", async function (req, res) {
+  try {
+    var page = Math.max(1, parseInt(req.query.page) || 1);
+    var limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
+
+    var match = { status: "rejected" };
+
+    if (req.query.expoId) {
+      if (!ObjectId.isValid(req.query.expoId)) {
+        return res.status(400).json({ Message: "Invalid Expo ID" });
+      }
+
+      match.expoId = new ObjectId(req.query.expoId);
+    }
+
+    var total = await expoApps.countDocuments(match);
+
+    var applications = await expoApps.aggregate([
+      { $match: match },
+      { $sort: { reviewedAt: -1 } },
+      { $skip: (page - 1) * limit },
+      { $limit: limit },
+
+      {
+        $lookup: {
+          from: "users",
+          localField: "userId",
+          foreignField: "_id",
+          as: "user"
+        }
+      },
+      { $unwind: { path: "$user", preserveNullAndEmptyArrays: true } },
+
+      {
+        $lookup: {
+          from: "expos",
+          localField: "expoId",
+          foreignField: "_id",
+          as: "expo"
+        }
+      },
+      { $unwind: { path: "$expo", preserveNullAndEmptyArrays: true } },
+
+      {
+        $project: {
+          userId: 1,
+          expoId: 1,
+          boothNumber: 1,
+          companyName: 1,
+          status: 1,
+          reviewedAt: 1,
+          name: "$user.name",
+          email: "$user.email",
+          expoTitle: "$expo.title"
+        }
+      }
+    ]).toArray();
+
+    return res.json({
+      Page: page,
+      Limit: limit,
+      Total: total,
+      Applications: applications
+    });
+
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
+
+
+/* ============================================================
+    GET SINGLE APPLICATION DETAILS
+   ============================================================ */
+
+router.get("/expo-applications/:applicationId", async function (req, res) {
+  try {
+    var applicationId = req.params.applicationId;
+
+    if (!ObjectId.isValid(applicationId)) {
+      return res.status(400).json({ Message: "Invalid Application ID" });
+    }
+
+    var application = await expoApps.aggregate([
+      {
+        $match: {
+          _id: new ObjectId(applicationId)
+        }
+      },
+      {
+        $lookup: {
+          from: "users",
+          localField: "userId",
+          foreignField: "_id",
+          as: "user"
+        }
+      },
+      { $unwind: { path: "$user", preserveNullAndEmptyArrays: true } },
+      {
+        $lookup: {
+          from: "expos",
+          localField: "expoId",
+          foreignField: "_id",
+          as: "expo"
+        }
+      },
+      { $unwind: { path: "$expo", preserveNullAndEmptyArrays: true } },
+      {
+        $project: {
+          userId: 1,
+          expoId: 1,
+          boothId: 1,
+          boothNumber: 1,
+          companyName: 1,
+          message: 1,
+          status: 1,
+          createdAt: 1,
+          reviewedAt: 1,
+          reviewedBy: 1,
+          pass: 1,
+
+          name: "$user.name",
+          email: "$user.email",
+          expoTitle: "$expo.title",
+          startDate: "$expo.startDate",
+          endDate: "$expo.endDate",
+          location: "$expo.location",
+
+          documents: {
+            $map: {
+              input: { $ifNull: ["$documents", []] },
+              as: "d",
+              in: {
+                id: "$$d._id",
+                originalName: "$$d.originalName",
+                mime: "$$d.mime",
+                size: "$$d.size",
+                uploadedAt: "$$d.uploadedAt"
+              }
+            }
+          }
+        }
+      }
+    ]).toArray();
+
+    if (application.length === 0) {
+      return res.status(404).json({ Message: "Application not found" });
+    }
+
+    return res.json({
+      Application: application[0]
+    });
+
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
+
+
+/* ============================================================
+   APPROVE EXPO APPLICATION
+   ============================================================ */
+
+
+
+// ============================================================
+// APPROVE EXPO APPLICATION
+// PUT /organizer/approve-expo-application/:applicationId
+// ============================================================
+
+router.put(
+  "/approve-expo-application/:applicationId",
+  auth("Organizer"),
+  async function (req, res) {
+    try {
+      var applicationId = req.params.applicationId;
+
+      if (!ObjectId.isValid(applicationId)) {
+        return res.status(400).json({
+          Message: "Invalid Application ID"
+        });
+      }
+
+      var appId = new ObjectId(applicationId);
+
+      // 1. Find pending application
+      var application = await expoApps.findOne({
+        _id: appId,
+        status: "pending"
+      });
+
+      if (!application) {
+        return res.status(404).json({
+          Message: "Pending application not found"
+        });
+      }
+
+      // 2. Find Expo
+      var expo = await expos.findOne({
+        _id: application.expoId
+      });
+
+      if (!expo) {
+        return res.status(404).json({
+          Message: "Expo not found"
+        });
+      }
+
+      // 3. Find matching booth allocation
+      var allocation = await expoBoothAllocations.findOne({
+        _id: application.allocationId,
+        expoId: application.expoId,
+        boothId: application.boothId,
+        status: "Pending",
+        exhibitorId: application.userId
+      });
+
+      if (!allocation) {
+        return res.status(409).json({
+          Message: "Booth allocation not found or does not match application"
+        });
+      }
+
+      var now = new Date();
+
+      // 4. Generate Exhibitor Pass
+      var passData = {
+        passId: crypto.randomBytes(8).toString("hex").toUpperCase(),
+        verificationToken: crypto.randomBytes(24).toString("hex"),
+
+        applicationId: appId,
+        userId: application.userId,
+        expoId: application.expoId,
+        boothId: application.boothId,
+        allocationId: allocation._id,
+
+        companyName: application.companyName,
+        boothNumber: allocation.boothNumber,
+
+        expoTitle: expo.title,
+        startDate: expo.startDate,
+        endDate: expo.endDate,
+        location: expo.location,
+
+        generatedAt: now
+      };
+
+      // 5. Update Booth Allocation
+      var allocationResult = await expoBoothAllocations.updateOne(
+        {
+          _id: allocation._id,
+          status: "Pending",
+          exhibitorId: application.userId
+        },
+        {
+          $set: {
+            status: "Allocated",
+            companyName: application.companyName,
+            updatedAt: now
+          }
+        }
+      );
+
+      if (allocationResult.modifiedCount !== 1) {
+        return res.status(409).json({
+          Message: "Booth allocation could not be updated"
+        });
+      }
+
+      // 6. Update Application
+      var updateResult = await expoApps.updateOne(
+        {
+          _id: appId,
+          status: "pending"
+        },
+        {
+          $set: {
+            status: "approved",
+            pass: passData,
+            reviewedBy: new ObjectId(req.user.id),
+            reviewedAt: now,
+            updatedAt: now
+          }
+        }
+      );
+
+      // 7. Rollback allocation if application update fails
+      if (updateResult.modifiedCount !== 1) {
+        await expoBoothAllocations.updateOne(
+          {
+            _id: allocation._id,
+            status: "Allocated"
+          },
+          {
+            $set: {
+              status: "Pending",
+              updatedAt: new Date()
+            }
+          }
+        );
+
+        return res.status(409).json({
+          Message: "Application approval failed. Allocation restored."
+        });
+      }
+
+      // 8. Get Exhibitor email
+      var user = await users.findOne(
+        { _id: application.userId },
+        { projection: { email: 1 } }
+      );
+
+      // 9. Send approval email (if email service exists)
+      if (user && user.email) {
+        try {
+          await safeEmail(
+            user.email,
+            "Expo Application Approved",
+            "Your application for " + expo.title +
+            " has been approved. Your booth number is " +
+            allocation.boothNumber +
+            ". Your pass ID is " + passData.passId
+          );
+        } catch (emailError) {
+          console.error("Approval email error:", emailError);
+        }
+      }
+
+      // 10. Success Response
+      return res.status(200).json({
+        Message: "Expo application approved successfully",
+        Status: "approved",
+        Application: {
+          ApplicationId: appId,
+          CompanyName: application.companyName,
+          BoothNumber: allocation.boothNumber
+        },
+        Pass: passData
+      });
+
+    } catch (error) {
+      console.error("Approve Expo Application Error:", error);
+      return serverError(res, error);
+    }
+  }
+);
+
+
+
+/* ============================================================
+    REJECT EXPO APPLICATION
+   ============================================================ */
+
+router.put("/reject-expo-application/:applicationId", async function (req, res) {
+  try {
+    var applicationId = req.params.applicationId;
+
+    if (!ObjectId.isValid(applicationId)) {
+      return res.status(400).json({ Message: "Invalid Application ID" });
+    }
+
+    var appId = new ObjectId(applicationId);
+
+    var application = await expoApps.findOne({
+      _id: appId,
+      status: "pending"
+    });
+
+    if (!application) {
+      return res.status(404).json({
+        Message: "Pending application not found"
+      });
+    }
+
+    var now = new Date();
+
+    var updateResult = await expoApps.updateOne(
+      {
+        _id: appId,
+        status: "pending"
+      },
+      {
+        $set: {
+          status: "rejected",
+          reviewedBy: new ObjectId(req.user.id),
+          reviewedAt: now,
+          updatedAt: now
+        },
+        $unset: {
+          pass: ""
+        }
+      }
+    );
+
+    if (updateResult.modifiedCount !== 1) {
+      return res.status(409).json({
+        Message: "Application was already reviewed"
+      });
+    }
+
+    var allocationFilter = application.allocationId
+      ? {
+          _id: application.allocationId,
+          status: "Pending"
+        }
+      : {
+          expoId: application.expoId,
+          boothId: application.boothId,
+          status: "Pending"
+        };
+
+    await expoBoothAllocations.updateOne(
+      allocationFilter,
+      {
+        $set: {
+          status: "Available",
+          exhibitorId: null,
+          companyName: null,
+          updatedAt: now
+        }
+      }
+    );
+
+    var result = await Promise.all([
+      users.findOne(
+        { _id: application.userId },
+        { projection: { email: 1 } }
+      ),
+      expos.findOne(
+        { _id: application.expoId },
+        { projection: { title: 1 } }
+      )
+    ]);
+
+    if (result[0] && result[0].email) {
+      safeEmail(
+        result[0].email,
+        "Expo Application Rejected",
+        "Your application for the expo \"" +
+        (result[1] ? result[1].title : "") +
+        "\" has been rejected."
+      );
+    }
+
+    return res.json({
+      Message: "Expo application rejected successfully",
+      Status: "rejected"
+    });
+
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
+
+
+/* ============================================================
+   LIST APPLICATION DOCUMENTS
+   ============================================================ */
+
+router.get("/expo-applications-documents/:applicationId", async function (req, res) {
+  try {
+    var applicationId = req.params.applicationId;
+
+    if (!ObjectId.isValid(applicationId)) {
+      return res.status(400).json({ Message: "Invalid Application ID" });
+    }
+
+    var application = await expoApps.findOne(
+      { _id: new ObjectId(applicationId) },
+      { projection: { documents: 1 } }
+    );
+
+    if (!application) {
+      return res.status(404).json({ Message: "Application not found" });
+    }
+
+    var documents = (application.documents || []).map(function (d) {
+      return {
+        DocumentId: d._id,
+        OriginalName: d.originalName,
+        Mime: d.mime,
+        Size: d.size,
+        UploadedAt: d.uploadedAt,
+        DownloadURL:
+          "/organizer/expo-applications/" +
+          applicationId +
+          "/documents/" +
+          d._id
+      };
+    });
+
+    return res.json({
+      Total: documents.length,
+      Documents: documents
+    });
+
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
+
+
+/* ============================================================
+   DOWNLOAD APPLICATION DOCUMENT FROM CLOUDINARY
+   ============================================================ */
+
+router.get("/expo-application/:applicationId/:docId", async function (req, res) {
+  try {
+    var applicationId = req.params.applicationId;
+    var docId = req.params.docId;
+
+    if (!ObjectId.isValid(applicationId) || !ObjectId.isValid(docId)) {
+      return res.status(400).json({
+        Message: "Invalid Application ID or Document ID"
+      });
+    }
+
+    var application = await expoApps.findOne(
+      { _id: new ObjectId(applicationId) },
+      { projection: { documents: 1 } }
+    );
+
+    if (!application) {
+      return res.status(404).json({
+        Message: "Application not found"
+      });
+    }
+
+    var document = (application.documents || []).find(function (d) {
+      return String(d._id) === docId;
+    });
+
+    if (!document || !document.cloudinaryUrl) {
+      return res.status(404).json({
+        Message: "Document not found"
+      });
+    }
+
+    var downloadUrl = document.cloudinaryUrl.replace(
+      "/upload/",
+      "/upload/fl_attachment/"
+    );
+
+    return res.json({
+      Message: "Document found",
+      PreviewURL: document.cloudinaryUrl,
+      DownloadURL: downloadUrl
+    });
+
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
+
+
+
+//  Remove Exhibitor From Expo
+
+router.delete("/remove-expo-exhibitor/:expoid/:exhibitorId", withExpo, async function (req, res) {
   try {
     var uid = new ObjectId(req.params.exhibitorId);
     var mine = await booths.find({ expoId: req.expo._id, exhibitorId: uid }).project({ boothNumber: 1 }).limit(MAX_BOOTHS_PER_EXPO).toArray();

@@ -1126,10 +1126,7 @@ router.post(
       }
 
       // Check temporary account lock
-      if (
-        user.lockUntil &&
-        user.lockUntil > new Date()
-      ) {
+      if (user.lockUntil && user.lockUntil > new Date()) {
         return res.status(423).json({
           Message: "Account temporarily locked. Try again later.",
         });
@@ -1148,14 +1145,14 @@ router.post(
         var set =
           attempts >= MAX_ATTEMPTS
             ? {
-              failedAttempts: 0,
-              lockUntil: new Date(
-                Date.now() + LOCK_MINUTES * 60 * 1000
-              ),
-            }
+                failedAttempts: 0,
+                lockUntil: new Date(
+                  Date.now() + LOCK_MINUTES * 60 * 1000
+                ),
+              }
             : {
-              failedAttempts: attempts,
-            };
+                failedAttempts: attempts,
+              };
 
         await users.updateOne(
           { _id: user._id },
@@ -1165,7 +1162,15 @@ router.post(
         return invalid();
       }
 
-      // Check if account is suspended
+      // Check self-deactivated account
+      if (user.selfDeactivated === true) {
+        return res.status(403).json({
+          Message: "Your account is deactivated. Please reactivate your account first.",
+          Status: "deactivated",
+        });
+      }
+
+      // Check admin suspension
       if (user.isSuspended === true) {
         return res.status(403).json({
           Message: "Your account has been suspended. Please contact the administrator.",
@@ -1179,11 +1184,9 @@ router.post(
         var sent = await sendOtp(user, "verify");
 
         return res.status(403).json({
-
           Message: sent
             ? "Email not verified. OTP sent to your email."
             : "Email not verified. Please wait before requesting another OTP.",
-
           Status: "pending",
         });
       }
@@ -1196,7 +1199,7 @@ router.post(
         });
       }
 
-      // Reset failed attempts and update login time
+      // Reset failed attempts
       await users.updateOne(
         { _id: user._id },
         {
@@ -1208,10 +1211,10 @@ router.post(
         }
       );
 
-      // Generate access and refresh tokens
+      // Generate tokens
       var token = await startSession(user, res);
 
-      // Send login notification email
+      // Login notification
       await safeEmail(
         user.email,
         "Account Logged In",
@@ -1219,12 +1222,10 @@ router.post(
       );
 
       return res.json({
-
         Message:
           user.role === "Admin"
             ? "Login Successful Admin!"
             : "Login Successful User!",
-
         Role: user.role,
         Status: user.status,
         Token: token,
@@ -2139,6 +2140,188 @@ router.get(
   }
 );
 
+router.put("/deactivate-account", auth(), async function (req, res) {
+  try {
+    var userId = new ObjectId(req.user.id);
+
+    await db.collection("users").updateOne(
+      { _id: userId },
+      {
+        $set: {
+          selfDeactivated: true,
+          selfDeactivatedAt: new Date()
+        }
+      }
+    );
+
+    await db.collection("refresh_tokens").deleteMany({
+      userId: userId
+    });
+
+    res.json({
+      Message: "Account deactivated successfully"
+    });
+
+  } catch (error) {
+    res.status(500).json({ Message: error.message });
+  }
+});
+
+router.post("/reactivate-account", async function (req, res) {
+  try {
+    var email = req.body.email.toLowerCase().trim();
+
+    var user = await db.collection("users").findOne({ email: email });
+
+    if (!user || !user.selfDeactivated) {
+      return res.status(400).json({
+        Message: "Account not found or is already active"
+      });
+    }
+
+    if (user.isSuspended === true) {
+      return res.status(403).json({
+        Message: "Your account is suspended by admin"
+      });
+    }
+
+    await sendOtp(user, "reactivate");
+
+    res.json({
+      Message: "Reactivation OTP sent to your email"
+    });
+
+  } catch (error) {
+    res.status(500).json({ Message: error.message });
+  }
+});
+
+router.post("/resend-reactivation-otp", async function (req, res) {
+  try {
+    var email = req.body.email.toLowerCase().trim();
+
+    var user = await db.collection("users").findOne({
+      email: email,
+      selfDeactivated: true
+    });
+
+    if (!user) {
+      return res.status(400).json({
+        Message: "Deactivated account not found"
+      });
+    }
+
+    if (user.isSuspended === true) {
+      return res.status(403).json({
+        Message: "Account suspended by admin"
+      });
+    }
+
+    var oldOtp = await db.collection("reactivation_otps").findOne({
+      email: email
+    });
+
+    if (oldOtp && Date.now() - oldOtp.createdAt.getTime() < 60000) {
+      return res.status(429).json({
+        Message: "Please wait 60 seconds before resending OTP"
+      });
+    }
+
+    var otp = crypto.randomInt(100000, 1000000).toString();
+    var otpHash = crypto.createHash("sha256").update(otp).digest("hex");
+
+    await db.collection("reactivation_otps").updateOne(
+      { email: email },
+      {
+        $set: {
+          otpHash: otpHash,
+          expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+          attempts: 0,
+          createdAt: new Date()
+        }
+      },
+      { upsert: true }
+    );
+    console.log("Reactivation OTP:", otp);
+    await sendemail(
+      email,
+      "New Account Reactivation OTP",
+      `Your new OTP is ${otp}. Valid for 10 minutes.`
+    );
+
+    res.json({ Message: "New OTP sent successfully" });
+
+  } catch (error) {
+    res.status(500).json({ Message: error.message });
+  }
+});
+
+router.post("/verify-reactivation-otp", async function (req, res) {
+  try {
+    var email = req.body.email.toLowerCase().trim();
+    var otp = String(req.body.otp || "");
+
+    var record = await db.collection("reactivation_otps").findOne({
+      email: email
+    });
+
+    if (!record) {
+      return res.status(400).json({ Message: "OTP not found" });
+    }
+
+    if (record.expiresAt <= new Date()) {
+      return res.status(400).json({
+        Message: "OTP expired. Please resend OTP"
+      });
+    }
+
+    if (record.attempts >= 5) {
+      return res.status(429).json({
+        Message: "Maximum attempts reached. Resend OTP"
+      });
+    }
+
+    var otpHash = crypto.createHash("sha256").update(otp).digest("hex");
+
+    if (otpHash !== record.otpHash) {
+      await db.collection("reactivation_otps").updateOne(
+        { email: email },
+        { $inc: { attempts: 1 } }
+      );
+
+      return res.status(400).json({ Message: "Invalid OTP" });
+    }
+
+    var result = await db.collection("users").updateOne(
+      {
+        email: email,
+        selfDeactivated: true,
+        isSuspended: { $ne: true }
+      },
+      {
+        $set: { selfDeactivated: false },
+        $unset: { selfDeactivatedAt: "" }
+      }
+    );
+
+    if (!result.modifiedCount) {
+      return res.status(400).json({
+        Message: "Account could not be reactivated"
+      });
+    }
+
+    await db.collection("reactivation_otps").deleteOne({
+      email: email
+    });
+
+    res.json({
+      Message: "Account reactivated successfully. Please login."
+    });
+
+  } catch (error) {
+    res.status(500).json({ Message: error.message });
+  }
+});
 // ==========================================================
 // NOTE: Organizer / Admin APIs were moved to Organizer.js
 // (exhibitor-requests, exhibitor-requests-approve/reject,
