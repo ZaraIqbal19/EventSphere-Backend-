@@ -673,15 +673,12 @@ router.get("/expo-booths/:expoId", withExpo, async function (req, res) {
   }
 });
 
+//Register For Expo
 
-// ---------- Register for the expo / cancel the registration ----------
-// POST /attendee/expos/:expoId/register
-// API Name : Register For Expo
-// Purpose  : Registers the Attendee for the expo (only while the expo is open).
-// Role     : Attendee (Bearer token)
-router.post("/expos/:expoId/register", actionLimiter, withExpo, async function (req, res) {
+router.post("/register-expo/:expoId", actionLimiter, withExpo, async function (req, res) {
   try {
     if (!expoOpen(req.expo)) return res.status(409).json({ Message: "Registration is closed for this expo" });
+    if (req.expo.registrationDeadline && req.expo.registrationDeadline < new Date()) return res.status(409).json({ Message: "The registration deadline has passed" });
     await registrations.insertOne({ userId: me(req), expoId: req.expo._id, sessionId: null, createdAt: new Date() });
     return res.status(201).json({ Message: "Registered for the expo" });
   } catch (error) {
@@ -690,11 +687,26 @@ router.post("/expos/:expoId/register", actionLimiter, withExpo, async function (
   }
 });
 
-// DELETE /attendee/expos/:expoId/register
-// API Name : Cancel Expo Registration
-// Purpose  : Cancels the expo registration and also the Attendee's session seats in that expo.
-// Role     : Attendee (Bearer token)
-router.delete("/expos/:expoId/register", actionLimiter, withExpo, async function (req, res) {
+//  Purpose  : Expos the Attendee has registered for.
+router.get("/my-expo-registrations", async function (req, res) {
+  try {
+    var list = await registrations.aggregate([
+      { $match: { userId: me(req), sessionId: null } },
+      { $sort: { createdAt: -1 } },
+      { $limit: 100 },
+      { $lookup: { from: "expos", localField: "expoId", foreignField: "_id", as: "expo" } },
+      { $unwind: "$expo" },
+      { $match: { "expo.status": { $in: VISIBLE } } },
+      { $project: { registeredAt: "$createdAt", expoId: 1, title: "$expo.title", location: "$expo.location", startDate: "$expo.startDate", endDate: "$expo.endDate" } },
+    ]).toArray();
+    return res.json({ Expos: list });
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
+
+//Delete Expo Registration
+router.delete("/cancel-expo-registration/:expoId", actionLimiter, withExpo, async function (req, res) {
   try {
     var uid = me(req);
     var del = await registrations.deleteOne({ userId: uid, expoId: req.expo._id, sessionId: null });
@@ -706,196 +718,131 @@ router.delete("/expos/:expoId/register", actionLimiter, withExpo, async function
   }
 });
 
-// ==========================================
-// EXHIBITOR & BOOTH BROWSING APIs
-// ==========================================
+// Purpose  : Exhibitors in an expo, with booth number, category, description and up to 5 products. Supports search by exhibitor name, category or product name / category.
 
-/* ================= EXHIBITORS (search, profile, booth) ================= */
-
-// ---------- Search and filter the exhibitors of an expo (?q=text&category=name) ----------
-// GET /attendee/expos/:expoId/exhibitors
-// API Name : Search Exhibitors Of An Expo
-// Purpose  : Searches / filters exhibitors of an expo (?q=&category=&page=&limit=).
-// Role     : Attendee (Bearer token)
-router.get("/expos/:expoId/exhibitors", withExpo, async function (req, res) {
-  try {
-    var q = parseQuery(exhibitorQuerySchema, req, res);
-    if (!q) return;
-    var and = [];
-    if (q.category) and.push({ "profile.category": exactRx(q.category) });
-    if (q.q) {
-      var rx = containsRx(q.q);
-      and.push({
-        $or: [
-          { companyName: rx }, { "profile.companyName": rx }, { "profile.description": rx }, { "profile.category": rx },
-          { "display.title": rx }, { "prods.name": rx }, { "prods.category": rx }, { "prods.description": rx },
-        ],
-      });
+router.get("/expo-exhibitors/:expoId", withExpo, async function (req, res) {
+    try {
+        var q = parseQuery(exhibitorQuerySchema, req, res);
+        if (!q) return;
+        var and = [];
+        if (q.category) and.push({ "profile.category": exactRx(q.category) });
+        if (q.product) {
+            var prx = containsRx(q.product);
+            and.push({ $or: [{ "prods.name": prx }, { "prods.category": prx }] });
+        }
+        if (q.q) {
+            var rx = containsRx(q.q);
+            and.push({ $or: [{ companyName: rx }, { "profile.companyName": rx }, { "profile.description": rx }, { "profile.category": rx }, { "display.title": rx }, { "prods.name": rx }, { "prods.category": rx }, { "prods.description": rx }] });
+        }
+        var pipeline = [
+            { $match: { expoId: req.expo._id, status: "Allocated" } },
+            { $lookup: { from: "exhibitor_profiles", localField: "exhibitorId", foreignField: "userId", as: "profile" } },
+            { $unwind: { path: "$profile", preserveNullAndEmptyArrays: true } },
+            { $lookup: { from: "exhibitor_products", localField: "exhibitorId", foreignField: "userId", as: "prods" } }
+        ];
+        if (and.length) pipeline.push({ $match: { $and: and } });
+        pipeline.push({ $sort: { companyName: 1 } });
+        pipeline.push({
+            $facet: {
+                total: [{ $count: "n" }],
+                items: [
+                    { $skip: (q.page - 1) * q.limit },
+                    { $limit: q.limit },
+                    {
+                        $project: {
+                            boothId: 1, boothNumber: 1, floorId: 1, exhibitorId: 1,
+                            companyName: { $ifNull: ["$profile.companyName", "$companyName"] },
+                            category: "$profile.category",
+                            description: { $substrCP: [{ $ifNull: ["$profile.description", ""] }, 0, 200] },
+                            logoUrl: "$profile.logo.url", boothTitle: "$display.title",
+                            products: { $slice: [{ $map: { input: "$prods", as: "p", in: { name: "$$p.name", type: "$$p.type" } } }, 5] }
+                        }
+                    }
+                ]
+            }
+        });
+        var r = await expoBoothAllocations.aggregate(pipeline).toArray();
+        var total = r[0] && r[0].total[0] ? r[0].total[0].n : 0;
+        return res.json({ Page: q.page, Limit: q.limit, Total: total, Exhibitors: r[0] ? r[0].items : [] });
+    } catch (error) {
+        return serverError(res, error);
     }
-    var pipeline = [
-      { $match: { expoId: req.expo._id, exhibitorId: { $ne: null } } },
-      { $lookup: { from: "exhibitor_profiles", localField: "exhibitorId", foreignField: "userId", as: "profile" } },
-      { $unwind: { path: "$profile", preserveNullAndEmptyArrays: true } },
-      { $lookup: { from: "exhibitor_products", localField: "exhibitorId", foreignField: "userId", as: "prods" } },
-    ];
-    if (and.length) pipeline.push({ $match: { $and: and } });
-    pipeline.push({ $sort: { companyName: 1 } });
-    pipeline.push({
-      $facet: {
-        total: [{ $count: "n" }],
-        items: [
-          { $skip: (q.page - 1) * q.limit },
-          { $limit: q.limit },
-          {
-            $project: {
-              boothId: "$_id", boothNumber: 1, x: 1, y: 1, width: 1, height: 1, exhibitorId: 1,
-              companyName: { $ifNull: ["$profile.companyName", "$companyName"] },
-              category: "$profile.category",
-              description: { $substrCP: [{ $ifNull: ["$profile.description", ""] }, 0, 200] },
-              logoUrl: "$profile.logoUrl",
-              boothTitle: "$display.title",
-              products: { $slice: [{ $map: { input: "$prods", as: "p", in: { name: "$$p.name", type: "$$p.type" } } }, 5] },
+});
+
+//Exhibitor Profile
+router.get("/exhibitor-profile/:exhibitorId", async function (req, res) {
+    try {
+        var exId = new ObjectId(req.params.exhibitorId);
+        var user = await users.findOne({ _id: exId, role: "Exhibitor", status: "active" }, { projection: { _id: 1 } });
+        if (!user) return res.status(404).json({ Message: "Exhibitor not found" });
+        var myBooths = await expoBoothAllocations.aggregate([
+            { $match: { exhibitorId: exId, status: "Allocated" } },
+            { $lookup: { from: "expos", localField: "expoId", foreignField: "_id", as: "expo" } },
+            { $unwind: "$expo" },
+            { $match: { "expo.status": { $in: VISIBLE } } },
+            { $limit: 20 }
+        ]).toArray();
+        if (!myBooths.length) return res.status(404).json({ Message: "Exhibitor not found" });
+        var r = await Promise.all([
+            profiles.findOne({ userId: exId }),
+            products.find({ userId: exId }).sort({ createdAt: -1 }).limit(50).toArray(),
+            staff.find({ userId: exId }).project({ name: 1, position: 1 }).limit(20).toArray()
+        ]);
+        var p = r[0] || {};
+        return res.json({
+            Exhibitor: {
+                id: exId, companyName: p.companyName || myBooths[0].companyName, description: p.description || "", category: p.category || "",
+                website: p.website || "", logoUrl: p.logo ? p.logo.url : "", contactEmail: p.contactEmail || "", contactPhone: p.contactPhone || "", address: p.address || ""
             },
-          },
-        ],
-      },
-    });
-    var r = await booths.aggregate(pipeline).toArray();
-    var total = r[0] && r[0].total[0] ? r[0].total[0].n : 0;
-    return res.json({ Page: q.page, Limit: q.limit, Total: total, Exhibitors: r[0] ? r[0].items : [] });
-  } catch (error) {
-    return serverError(res, error);
-  }
-});
-
-// ---------- Categories to use as a filter ----------
-// GET /attendee/expos/:expoId/categories
-// API Name : Exhibitor Categories
-// Purpose  : Exhibitor categories of an expo, to use as a filter.
-// Role     : Attendee (Bearer token)
-router.get("/expos/:expoId/categories", withExpo, async function (req, res) {
-  try {
-    var list = await booths.aggregate([
-      { $match: { expoId: req.expo._id, exhibitorId: { $ne: null } } },
-      { $lookup: { from: "exhibitor_profiles", localField: "exhibitorId", foreignField: "userId", as: "profile" } },
-      { $unwind: "$profile" },
-      { $match: { "profile.category": { $exists: true, $ne: "" } } },
-      { $group: { _id: "$profile.category", exhibitors: { $sum: 1 } } },
-      { $sort: { _id: 1 } },
-      { $limit: 100 },
-    ]).toArray();
-    return res.json({ Categories: list.map(function (c) { return { name: c._id, exhibitors: c.exhibitors }; }) });
-  } catch (error) {
-    return serverError(res, error);
-  }
-});
-
-// ---------- Public profile of one exhibitor (only if it has a booth in a visible expo) ----------
-// GET /attendee/exhibitors/:exhibitorId
-// API Name : Exhibitor Public Profile
-// Purpose  : Public profile, booths, products and staff names of one exhibitor.
-// Role     : Attendee (Bearer token)
-router.get("/exhibitors/:exhibitorId", async function (req, res) {
-  try {
-    var exId = new ObjectId(req.params.exhibitorId);
-    var user = await users.findOne({ _id: exId, role: "Exhibitor", status: "active" }, { projection: { _id: 1 } });
-    if (!user) return res.status(404).json({ Message: "Exhibitor not found" });
-
-    var myBooths = await booths.aggregate([
-      { $match: { exhibitorId: exId } },
-      { $lookup: { from: "expos", localField: "expoId", foreignField: "_id", as: "expo" } },
-      { $unwind: "$expo" },
-      { $match: { "expo.status": { $in: VISIBLE } } },
-      { $limit: 20 },
-      { $project: { boothNumber: 1, x: 1, y: 1, width: 1, height: 1, display: 1, expoId: 1, companyName: 1, expoTitle: "$expo.title" } },
-    ]).toArray();
-    if (!myBooths.length) return res.status(404).json({ Message: "Exhibitor not found" });
-
-    var r = await Promise.all([
-      profiles.findOne({ userId: exId }),
-      products.find({ userId: exId }).sort({ createdAt: -1 }).limit(50).toArray(),
-      staff.find({ userId: exId }).project({ name: 1, position: 1 }).limit(20).toArray(),
-    ]);
-    var p = r[0] || {};
-    return res.json({
-      Exhibitor: {
-        id: exId,
-        companyName: p.companyName || myBooths[0].companyName,
-        description: p.description || "", category: p.category || "", website: p.website || "", logoUrl: p.logoUrl || "",
-        contactEmail: p.contactEmail || "", contactPhone: p.contactPhone || "", address: p.address || "",
-      },
-      Booths: myBooths.map(function (b) {
-        return {
-          id: b._id, expoId: b.expoId, expoTitle: b.expoTitle, boothNumber: b.boothNumber,
-          location: { x: b.x, y: b.y, width: b.width, height: b.height }, display: b.display || {},
-        };
-      }),
-      Products: r[1].map(function (x) { return { id: x._id, name: x.name, type: x.type, description: x.description, category: x.category, price: x.price }; }),
-      Staff: r[2].map(function (x) { return { name: x.name, position: x.position }; }),   // no staff phone or email here
-    });
-  } catch (error) {
-    return serverError(res, error);
-  }
-});
-
-// ---------- One booth (opening it is counted as a booth visit for the organizer's traffic report) ----------
-// GET /attendee/booths/:boothId
-// API Name : Booth Details (counts a Booth Visit)
-// Purpose  : Booth page with exhibitor, products and staff. Opening it records a booth visit (once per 30 minutes per user).
-// Role     : Attendee (Bearer token)
-router.get("/booths/:boothId", async function (req, res) {
-  try {
-    var uid = me(req);
-    var boothId = new ObjectId(req.params.boothId);
-    var booth = await booths.findOne({ _id: boothId });
-    var expo = booth && booth.exhibitorId ? await expos.findOne({ _id: booth.expoId, status: { $in: VISIBLE } }) : null;
-    if (!booth || !booth.exhibitorId || !expo) return res.status(404).json({ Message: "Booth not found" });
-
-    try {                                                  // a counting problem must never break the page
-      var since = new Date(Date.now() - VISIT_GAP_MIN * 60 * 1000);
-      var recent = await boothVisits.findOne({ userId: uid, boothId: boothId, createdAt: { $gt: since } }, { projection: { _id: 1 } });
-      if (!recent) await boothVisits.insertOne({ userId: uid, expoId: booth.expoId, boothId: boothId, createdAt: new Date() });
-    } catch (e) {
-      console.error("Booth visit not saved:", e);
+            Booths: myBooths.map(function (b) { return { id: b.boothId, expoId: b.expoId, expoTitle: b.expo.title, boothNumber: b.boothNumber, floorId: b.floorId, display: b.display || {} }; }),
+            Products: r[1].map(function (x) { return { id: x._id, name: x.name, type: x.type, description: x.description, category: x.category, price: x.price }; }),
+            Staff: r[2].map(function (x) { return { name: x.name, position: x.position }; })
+        });
+    } catch (error) {
+        return serverError(res, error);
     }
-
-    var r = await Promise.all([
-      profiles.findOne({ userId: booth.exhibitorId }),
-      products.find({ userId: booth.exhibitorId }).sort({ createdAt: -1 }).limit(20).toArray(),
-      staff.find({ userId: booth.exhibitorId, $or: [{ boothId: boothId }, { boothId: null }] }).project({ name: 1, position: 1 }).limit(20).toArray(),
-    ]);
-    var p = r[0] || {};
-    return res.json({
-      Booth: {
-        id: booth._id, boothNumber: booth.boothNumber, size: booth.size,
-        location: { x: booth.x, y: booth.y, width: booth.width, height: booth.height },
-        display: booth.display || {},
-      },
-      Expo: { id: expo._id, title: expo.title },
-      Exhibitor: {
-        id: booth.exhibitorId, companyName: p.companyName || booth.companyName,
-        category: p.category || "", logoUrl: p.logoUrl || "", website: p.website || "",
-      },
-      Products: r[1].map(function (x) { return { id: x._id, name: x.name, type: x.type, description: x.description, price: x.price }; }),
-      Staff: r[2].map(function (x) { return { name: x.name, position: x.position }; }),
-    });
-  } catch (error) {
-    return serverError(res, error);
-  }
 });
 
-// ==========================================
-// SESSION, REGISTRATION & BOOKMARK APIs
-// ==========================================
+// Get Booth Details
+router.get("/booths/:boothId", async function (req, res) {
+    try {
+        var uid = me(req);
+        var boothId = new ObjectId(req.params.boothId);
+        var filter = { boothId: boothId, status: "Allocated" };
+        if (ObjectId.isValid(req.query.expoId)) filter.expoId = new ObjectId(req.query.expoId);
+        var allocation = await expoBoothAllocations.find(filter).sort({ assignedAt: -1 }).limit(1).next();
+        var expo = allocation ? await expos.findOne({ _id: allocation.expoId, status: { $in: VISIBLE } }) : null;
+        var booth = expo ? await booths.findOne({ _id: boothId }) : null;
+        if (!booth) return res.status(404).json({ Message: "Booth not found" });
 
-/* ================= SCHEDULE (sessions) ================= */
+        try { // a counting problem must never break the page
+            var since = new Date(Date.now() - VISIT_GAP_MIN * 60 * 1000);
+            var recent = await boothVisits.findOne({ userId: uid, boothId: boothId, createdAt: { $gt: since } }, { projection: { _id: 1 } });
+            if (!recent) await boothVisits.insertOne({ userId: uid, expoId: expo._id, boothId: boothId, createdAt: new Date() });
+        } catch (e) { console.error("Booth visit not saved:", e); }
 
-// ---------- Schedule of an expo (?from=&to=&topic=&q=) ----------
-// GET /attendee/expos/:expoId/sessions
-// API Name : Expo Schedule
+        var r = await Promise.all([
+            profiles.findOne({ userId: allocation.exhibitorId }),
+            products.find({ userId: allocation.exhibitorId }).sort({ createdAt: -1 }).limit(20).toArray(),
+            staff.find({ userId: allocation.exhibitorId, $or: [{ boothId: boothId }, { boothId: null }] }).project({ name: 1, position: 1 }).limit(20).toArray(),
+            db.collection("floors").findOne({ _id: booth.floorId })
+        ]);
+        var p = r[0] || {};
+        return res.json({
+            Booth: { id: booth._id, boothNumber: booth.boothNumber, size: booth.size, floorName: r[3] ? r[3].floorName : null, floorImage: r[3] && r[3].image ? r[3].image.url : null, display: allocation.display || {} },
+            Expo: { id: expo._id, title: expo.title },
+            Exhibitor: { id: allocation.exhibitorId, companyName: p.companyName || allocation.companyName, category: p.category || "", logoUrl: p.logo ? p.logo.url : "", website: p.website || "" },
+            Products: r[1].map(function (x) { return { id: x._id, name: x.name, type: x.type, description: x.description, price: x.price }; }),
+            Staff: r[2].map(function (x) { return { name: x.name, position: x.position }; })
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
 // Purpose  : Sessions of an expo (?from=&to=&topic=&q=&page=&limit=) with registered / bookmarked flags and seats left.
-// Role     : Attendee (Bearer token)
-router.get("/expos/:expoId/sessions", withExpo, async function (req, res) {
+
+router.get("/expo-sessions/:expoId", withExpo, async function (req, res) {
   try {
     var q = parseQuery(sessionQuerySchema, req, res);
     if (!q) return;
@@ -922,12 +869,8 @@ router.get("/expos/:expoId/sessions", withExpo, async function (req, res) {
   }
 });
 
-// ---------- One session ----------
-// GET /attendee/sessions/:sessionId
-// API Name : Get Session
 // Purpose  : One session with seats left and the Attendee's registered / bookmarked flags.
-// Role     : Attendee (Bearer token)
-router.get("/sessions/:sessionId", async function (req, res) {
+router.get("/expo-session-details/:sessionId", async function (req, res) {
   try {
     var ctx = await loadSession(req, res);
     if (!ctx) return;
@@ -938,18 +881,55 @@ router.get("/sessions/:sessionId", async function (req, res) {
   }
 });
 
-// ---------- Register for a session (this also registers you for its expo) ----------
-// POST /attendee/sessions/:sessionId/register
-// API Name : Register For Session
+//Purpose  : Bookmarks a session.
+
+router.post("/bookmark-sessions/:sessionId", actionLimiter, async function (req, res) {
+  try {
+    var ctx = await loadSession(req, res);
+    if (!ctx) return;
+    await bookmarks.insertOne({ userId: me(req), expoId: ctx.session.expoId, sessionId: ctx.session._id, createdAt: new Date() });
+    return res.status(201).json({ Message: "Bookmarked" });
+  } catch (error) {
+    if (error && error.code === 11000) return res.status(409).json({ Message: "Already bookmarked" });
+    return serverError(res, error);
+  }
+});
+
+//Get Bookmarked Sessions
+
+router.get("/bookmarked-sessions", async function (req, res) {
+  try {
+    var uid = me(req);
+    var bookmarkedSessions = await bookmarks.find({ userId: uid }).toArray();
+    var sessionIds = bookmarkedSessions.map(b => b.sessionId);
+    if (!sessionIds.length) return res.json({ Sessions: [] });
+    var list = await sessions.find({ _id: { $in: sessionIds } }).toArray();
+    return res.json({ Sessions: await decorate(uid, list) });
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
+
+// Purpose  : Removes a session bookmark.
+router.delete("/remove-bookmark-session/:sessionId", actionLimiter, async function (req, res) {
+  try {
+    var del = await bookmarks.deleteOne({ userId: me(req), sessionId: new ObjectId(req.params.sessionId) });
+    if (del.deletedCount !== 1) return res.status(404).json({ Message: "Bookmark not found" });
+    return res.json({ Message: "Bookmark removed" });
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
+
 // Purpose  : Registers for a session (also registers for its expo). Fails if the session is full or ended; warns on time overlap.
-// Role     : Attendee (Bearer token)
-router.post("/sessions/:sessionId/register", actionLimiter, async function (req, res) {
+router.post("/register-session/:sessionId", actionLimiter, async function (req, res) {
   try {
     var ctx = await loadSession(req, res);
     if (!ctx) return;
     var s = ctx.session;
     var uid = me(req);
     if (!expoOpen(ctx.expo)) return res.status(409).json({ Message: "Registration is closed for this expo" });
+    if (s.status === "cancelled") return res.status(409).json({ Message: "This session was cancelled" });
     if (s.endTime <= new Date()) return res.status(409).json({ Message: "This session has already ended" });
 
     // the expo registration comes with the first session (ignore it if it already exists)
@@ -991,159 +971,20 @@ router.post("/sessions/:sessionId/register", actionLimiter, async function (req,
   }
 });
 
-// DELETE /attendee/sessions/:sessionId/register
-// API Name : Cancel Session Registration
-// Purpose  : Cancels the Attendee's registration for a session.
-// Role     : Attendee (Bearer token)
-router.delete("/sessions/:sessionId/register", actionLimiter, async function (req, res) {
+// Get My Session Registrations
+
+router.get("/my-session-registrations", async function (req, res) {
   try {
-    var del = await registrations.deleteOne({ userId: me(req), sessionId: new ObjectId(req.params.sessionId) });
-    if (del.deletedCount !== 1) return res.status(404).json({ Message: "You are not registered for this session" });
-    return res.json({ Message: "Registration cancelled" });
-  } catch (error) {
-    return serverError(res, error);
-  }
-});
-
-// ---------- Bookmark / remove bookmark ----------
-// POST /attendee/sessions/:sessionId/bookmark
-// API Name : Bookmark Session
-// Purpose  : Bookmarks a session.
-// Role     : Attendee (Bearer token)
-router.post("/sessions/:sessionId/bookmark", actionLimiter, async function (req, res) {
-  try {
-    var ctx = await loadSession(req, res);
-    if (!ctx) return;
-    await bookmarks.insertOne({ userId: me(req), expoId: ctx.session.expoId, sessionId: ctx.session._id, createdAt: new Date() });
-    return res.status(201).json({ Message: "Bookmarked" });
-  } catch (error) {
-    if (error && error.code === 11000) return res.status(409).json({ Message: "Already bookmarked" });
-    return serverError(res, error);
-  }
-});
-
-// DELETE /attendee/sessions/:sessionId/bookmark
-// API Name : Remove Session Bookmark
-// Purpose  : Removes a session bookmark.
-// Role     : Attendee (Bearer token)
-router.delete("/sessions/:sessionId/bookmark", actionLimiter, async function (req, res) {
-  try {
-    var del = await bookmarks.deleteOne({ userId: me(req), sessionId: new ObjectId(req.params.sessionId) });
-    if (del.deletedCount !== 1) return res.status(404).json({ Message: "Bookmark not found" });
-    return res.json({ Message: "Bookmark removed" });
-  } catch (error) {
-    return serverError(res, error);
-  }
-});
-
-// ==========================================
-// MY REGISTRATIONS, MY SCHEDULE & NOTIFICATION APIs
-// ==========================================
-
-/* ================= MY REGISTRATIONS, MY SCHEDULE, NOTIFICATIONS ================= */
-
-// ---------- Expos I registered for ----------
-// GET /attendee/my/registrations
-// API Name : My Expo Registrations
-// Purpose  : Expos the Attendee has registered for.
-// Role     : Attendee (Bearer token)
-router.get("/my/registrations", async function (req, res) {
-  try {
-    var list = await registrations.aggregate([
-      { $match: { userId: me(req), sessionId: null } },
-      { $sort: { createdAt: -1 } },
-      { $limit: 100 },
-      { $lookup: { from: "expos", localField: "expoId", foreignField: "_id", as: "expo" } },
-      { $unwind: "$expo" },
-      { $match: { "expo.status": { $in: VISIBLE } } },
-      { $project: { registeredAt: "$createdAt", expoId: 1, title: "$expo.title", location: "$expo.location", startDate: "$expo.startDate", endDate: "$expo.endDate" } },
-    ]).toArray();
-    return res.json({ Expos: list });
-  } catch (error) {
-    return serverError(res, error);
-  }
-});
-
-// ---------- My schedule: sessions I registered for or bookmarked (?expoId=) ----------
-// GET /attendee/my/schedule
-// API Name : My Schedule
-// Purpose  : Sessions the Attendee registered for or bookmarked (?expoId=).
-// Role     : Attendee (Bearer token)
-router.get("/my/schedule", async function (req, res) {
-  try {
-    var q = parseQuery(myScheduleQuerySchema, req, res);
-    if (!q) return;
     var uid = me(req);
-    var ids = await mySessionIds(uid, q.expoId ? new ObjectId(q.expoId) : null);
-    if (!ids.length) return res.json({ Sessions: [] });
-    var list = await sessions.find({ _id: { $in: ids } }).sort({ startTime: 1 }).limit(500).toArray();
-    return res.json({ Sessions: await decorate(uid, list) });
+    var registrations = await sessions.find({ userId: uid }).toArray();
+    return res.json({ Registrations: registrations });
   } catch (error) {
     return serverError(res, error);
   }
 });
 
-// ---------- Notifications (call it every minute or so): reminders, schedule changes, unread messages ----------
-// GET /attendee/notifications
-// API Name : My Notifications
-// Purpose  : Session reminders, schedule changes and unread-message count (?hours=1..72).
-// Role     : Attendee (Bearer token)
-router.get("/notifications", async function (req, res) {
-  try {
-    var q = parseQuery(notificationQuerySchema, req, res);
-    if (!q) return;
-    var uid = me(req);
-    var now = new Date();
-    var until = new Date(now.getTime() + q.hours * 60 * 60 * 1000);
-    var recent = new Date(now.getTime() - 48 * 60 * 60 * 1000);
-    var ids = await mySessionIds(uid, null);
-
-    var r = await Promise.all([
-      ids.length ? sessions.find({ _id: { $in: ids }, startTime: { $gte: now, $lte: until } }).sort({ startTime: 1 }).limit(50).toArray() : [],
-      ids.length
-        ? sessions.find({ _id: { $in: ids }, endTime: { $gt: now }, updatedAt: { $gte: recent }, $expr: { $gt: ["$updatedAt", "$createdAt"] } }).limit(50).toArray()
-        : [],
-      messages.countDocuments({ toUserId: uid, readAt: null }),
-    ]);
-    return res.json({
-      Reminders: r[0].map(function (s) {
-        return { type: "reminder", sessionId: s._id, title: s.title, location: s.location, startTime: s.startTime, minutesLeft: Math.max(0, Math.round((s.startTime - now) / 60000)) };
-      }),
-      ScheduleChanges: r[1].map(function (s) {
-        return { type: "schedule_changed", sessionId: s._id, title: s.title, location: s.location, startTime: s.startTime, endTime: s.endTime, updatedAt: s.updatedAt };
-      }),
-      UnreadMessages: r[2],
-      GeneratedAt: now,
-    });
-  } catch (error) {
-    return serverError(res, error);
-  }
-});
-
-// ==========================================
-// MESSAGE APIs
-// ==========================================
-
-/* ================= MESSAGES (to organizers or exhibitors) ================= */
-
-// An attendee may message: the organizers (no toUserId), an exhibitor who has a booth in a published expo,
-// or an exhibitor who already wrote to me (a reply).
-async function canMessageExhibitor(uid, toId) {
-  var target = await users.findOne({ _id: toId, role: "Exhibitor", status: "active" }, { projection: { _id: 1 } });
-  if (!target) return false;
-  var wrote = await messages.findOne({ fromUserId: toId, toUserId: uid }, { projection: { _id: 1 } });
-  if (wrote) return true;
-  var expoIds = await booths.distinct("expoId", { exhibitorId: toId });
-  if (!expoIds.length) return false;
-  var open = await expos.findOne({ _id: { $in: expoIds }, status: "published" }, { projection: { _id: 1 } });
-  return !!open;
-}
-
-// POST /attendee/messages
-// API Name : Send Message
 // Purpose  : Sends a message to the organizers (no toUserId) or to an exhibitor of a published expo.
-// Role     : Attendee (Bearer token)
-router.post("/messages", messageLimiter, validate(messageSchema), async function (req, res) {
+router.post("/send-message", messageLimiter, validate(messageSchema), async function (req, res) {
   try {
     var uid = me(req);
     var to = req.body.toUserId ? new ObjectId(req.body.toUserId) : null;
@@ -1159,17 +1000,15 @@ router.post("/messages", messageLimiter, validate(messageSchema), async function
       createdAt: new Date(),
       readAt: null,
     });
+    await notify(to || await organizerIds(), "new_message", "New message", req.body.subject, { messageId: r.insertedId });
     return res.status(201).json({ Message: "Message sent", MessageId: r.insertedId });
   } catch (error) {
     return serverError(res, error);
   }
 });
 
-// GET /attendee/messages
-// API Name : List My Messages
 // Purpose  : Inbox or sent messages (?box=inbox|sent&page=&limit=) with the unread count.
-// Role     : Attendee (Bearer token)
-router.get("/messages", async function (req, res) {
+router.get("/get-messages", async function (req, res) {
   try {
     var q = parseQuery(messageQuerySchema, req, res);
     if (!q) return;
@@ -1197,87 +1036,6 @@ router.get("/messages", async function (req, res) {
       ]).toArray(),
     ]);
     return res.json({ Page: q.page, Limit: q.limit, Box: q.box, Total: r[0], Unread: r[1], Messages: r[2] });
-  } catch (error) {
-    return serverError(res, error);
-  }
-});
-
-// PATCH /attendee/messages/:messageId/read
-// API Name : Mark Message As Read
-// Purpose  : Marks one received message as read.
-// Role     : Attendee (Bearer token)
-router.patch("/messages/:messageId/read", async function (req, res) {
-  try {
-    var m = await messages.findOne({ _id: new ObjectId(req.params.messageId), toUserId: me(req) }, { projection: { readAt: 1 } });
-    if (!m) return res.status(404).json({ Message: "Message not found" });
-    if (!m.readAt) await messages.updateOne({ _id: m._id, readAt: null }, { $set: { readAt: new Date() } });
-    return res.json({ Message: "Marked as read" });
-  } catch (error) {
-    return serverError(res, error);
-  }
-});
-
-// ==========================================
-// FEEDBACK & SUPPORT REQUEST APIs
-// ==========================================
-
-/* ================= FEEDBACK AND SUPPORT ================= */
-
-// POST /attendee/feedback
-// API Name : Send Feedback
-// Purpose  : Submits feedback (message and optional rating 1-5).
-// Role     : Attendee (Bearer token)
-router.post("/feedback", formLimiter, validate(feedbackSchema), async function (req, res) {
-  try {
-    await feedback.insertOne({
-      userId: me(req),
-      role: "Attendee",
-      message: req.body.message,
-      rating: req.body.rating === undefined ? null : req.body.rating,
-      createdAt: new Date(),
-    });
-    return res.status(201).json({ Message: "Thank you for your feedback" });
-  } catch (error) {
-    return serverError(res, error);
-  }
-});
-
-// POST /attendee/support-requests
-// API Name : Create Support Request
-// Purpose  : Creates a support request (max 20 open at a time).
-// Role     : Attendee (Bearer token)
-router.post("/support-requests", formLimiter, validate(supportSchema), async function (req, res) {
-  try {
-    var uid = me(req);
-    var open = await supportRequests.countDocuments({ userId: uid, status: { $in: ["open", "in_progress"] } });
-    if (open >= MAX_OPEN_SUPPORT) return res.status(409).json({ Message: "You already have " + open + " open support requests" });
-    var now = new Date();
-    var doc = { userId: uid, subject: req.body.subject, message: req.body.message, status: "open", createdAt: now, updatedAt: now };
-    var r = await supportRequests.insertOne(doc);
-    return res.status(201).json({ Message: "Support request created", SupportId: r.insertedId, Status: "open" });
-  } catch (error) {
-    return serverError(res, error);
-  }
-});
-
-// GET /attendee/support-requests
-// API Name : List My Support Requests
-// Purpose  : Lists the Attendee's own support requests (?status=&page=&limit=).
-// Role     : Attendee (Bearer token)
-router.get("/support-requests", async function (req, res) {
-  try {
-    var q = parseQuery(supportQuerySchema, req, res);
-    if (!q) return;
-    var filter = { userId: me(req) };
-    if (q.status) filter.status = q.status;
-    var total = await supportRequests.countDocuments(filter);
-    var list = await supportRequests.find(filter)
-      .sort({ createdAt: -1 })
-      .skip((q.page - 1) * q.limit)
-      .limit(q.limit)
-      .project({ subject: 1, message: 1, status: 1, createdAt: 1, updatedAt: 1 })
-      .toArray();
-    return res.json({ Page: q.page, Limit: q.limit, Total: total, Requests: list });
   } catch (error) {
     return serverError(res, error);
   }
