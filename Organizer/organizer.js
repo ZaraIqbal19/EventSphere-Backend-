@@ -1693,12 +1693,15 @@ router.delete(
 // BOOTH ALLOCATION MANAGEMENT APIs
 // ==========================================
 
+
 router.post(
   "/allocate-booth/:expoId/:boothId",
+  auth("Organizer"),
   async function (req, res) {
     try {
       var expoId = req.params.expoId;
       var boothId = req.params.boothId;
+      var input = req.body;
 
       // Validate IDs
       if (
@@ -1707,6 +1710,19 @@ router.post(
       ) {
         return res.status(400).json({
           Message: "Invalid Expo ID or Booth ID"
+        });
+      }
+
+      // Validate Price
+      var price = input.price;
+
+      if (
+        typeof price !== "number" ||
+        !Number.isFinite(price) ||
+        price < 0
+      ) {
+        return res.status(400).json({
+          Message: "Price must be a valid non-negative number"
         });
       }
 
@@ -1721,7 +1737,7 @@ router.post(
         });
       }
 
-      // Find Floor Booth
+      // Find Booth
       var booth = await booths.findOne({
         _id: new ObjectId(boothId)
       });
@@ -1744,7 +1760,7 @@ router.post(
         });
       }
 
-      // Check allocations of this booth in other Expos
+      // Check allocations in other Expos
       var previousAllocations = await expoBoothAllocations.find({
         boothId: booth._id
       }).toArray();
@@ -1783,8 +1799,9 @@ router.post(
         expoId: expo._id,
         boothId: booth._id,
         floorId: booth.floorId,
-
         boothNumber: booth.boothNumber,
+
+        price: price,
 
         exhibitorId: null,
         companyName: null,
@@ -1821,10 +1838,13 @@ router.post(
   }
 );
 
+
 // Purpose: Allocate multiple Floor-based booths to one Expo.
+
 
 router.post(
   "/allocate-multiple-booths/:expoId",
+  auth("Organizer"),
   async function (req, res) {
     try {
       var expoId = req.params.expoId;
@@ -1853,7 +1873,29 @@ router.post(
         });
       }
 
-      // 3. Validate every Booth ID
+      // 3. Validate Prices Array
+      if (
+        !Array.isArray(input.prices) ||
+        input.prices.length !== input.boothIds.length
+      ) {
+        return res.status(400).json({
+          Message: "Please provide a price for every booth"
+        });
+      }
+
+      for (var i = 0; i < input.prices.length; i++) {
+        if (
+          typeof input.prices[i] !== "number" ||
+          !Number.isFinite(input.prices[i]) ||
+          input.prices[i] < 0
+        ) {
+          return res.status(400).json({
+            Message: "Invalid price at index " + i
+          });
+        }
+      }
+
+      // 4. Validate Every Booth ID
       for (var i = 0; i < input.boothIds.length; i++) {
         if (!ObjectId.isValid(input.boothIds[i])) {
           return res.status(400).json({
@@ -1862,12 +1904,12 @@ router.post(
         }
       }
 
-      // 4. Convert IDs into ObjectIds
+      // 5. Convert IDs
       var boothIds = input.boothIds.map(function (id) {
         return new ObjectId(id);
       });
 
-      // 5. Check Duplicate IDs in Request
+      // 6. Check Duplicate IDs
       var uniqueIds = [
         ...new Set(boothIds.map(function (id) {
           return id.toString();
@@ -1880,7 +1922,7 @@ router.post(
         });
       }
 
-      // 6. Find Expo
+      // 7. Find Expo
       var expo = await expos.findOne({
         _id: new ObjectId(expoId)
       });
@@ -1891,7 +1933,7 @@ router.post(
         });
       }
 
-      // 7. Validate Expo Dates
+      // 8. Validate Expo Dates
       var expoStart = new Date(expo.startDate);
       var expoEnd = new Date(expo.endDate);
 
@@ -1905,7 +1947,7 @@ router.post(
         });
       }
 
-      // 8. Find All Selected Booths
+      // 9. Find Selected Booths
       var selectedBooths = await booths.find({
         _id: { $in: boothIds }
       }).toArray();
@@ -1918,7 +1960,7 @@ router.post(
         });
       }
 
-      // 9. Check if any Booth is already assigned
+      // 10. Check Already Assigned Booths
       var assignedBooths = selectedBooths.filter(function (booth) {
         return booth.exhibitorId;
       });
@@ -1932,7 +1974,7 @@ router.post(
         });
       }
 
-      // 10. Check Existing Allocations for These Booths
+      // 11. Check Existing Allocations
       var existingAllocations = await expoBoothAllocations.find({
         boothId: { $in: boothIds }
       }).toArray();
@@ -1942,7 +1984,6 @@ router.post(
       for (var j = 0; j < existingAllocations.length; j++) {
         var allocation = existingAllocations[j];
 
-        // Same Expo: already allocated
         if (allocation.expoId.toString() === expo._id.toString()) {
           conflicts.push({
             boothNumber: allocation.boothNumber,
@@ -1952,7 +1993,6 @@ router.post(
           continue;
         }
 
-        // Check other Expo dates
         var otherExpo = await expos.findOne({
           _id: allocation.expoId
         });
@@ -1964,7 +2004,6 @@ router.post(
         var otherStart = new Date(otherExpo.startDate);
         var otherEnd = new Date(otherExpo.endDate);
 
-        // Date overlap check
         if (
           expoStart <= otherEnd &&
           expoEnd >= otherStart
@@ -1976,7 +2015,7 @@ router.post(
         }
       }
 
-      // 11. Stop if Any Conflict Exists
+      // 12. Stop if Conflicts Exist
       if (conflicts.length > 0) {
         return res.status(409).json({
           Message: "Booth allocation failed due to conflicts",
@@ -1984,18 +2023,26 @@ router.post(
         });
       }
 
-      // 12. Prepare Allocation Documents
+      // 13. Prepare Allocation Documents
       var now = new Date();
 
       var allocationDocuments = selectedBooths.map(function (booth) {
+        var index = boothIds.findIndex(function (id) {
+          return id.toString() === booth._id.toString();
+        });
+
         return {
           expoId: expo._id,
           boothId: booth._id,
           floorId: booth.floorId,
           boothNumber: booth.boothNumber,
+
+          price: input.prices[index],
+
           exhibitorId: null,
           companyName: null,
           status: "Available",
+
           allocatedBy: new ObjectId(req.user.id),
           allocatedAt: now,
           createdAt: now,
@@ -2003,13 +2050,13 @@ router.post(
         };
       });
 
-      // 13. Insert All Allocations
+      // 14. Insert Allocations
       await expoBoothAllocations.insertMany(
         allocationDocuments,
         { ordered: true }
       );
 
-      // 14. Success Response
+      // 15. Success Response
       return res.status(201).json({
         Message: "Multiple booths allocated successfully",
         Expo: {
@@ -2033,6 +2080,7 @@ router.post(
     }
   }
 );
+
 
 
 router.get(
