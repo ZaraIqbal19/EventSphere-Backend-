@@ -2322,6 +2322,32 @@ router.post("/verify-reactivation-otp", async function (req, res) {
     res.status(500).json({ Message: error.message });
   }
 });
+
+/* ================= AUTH STATUS ================= */
+router.get("/auth-status", auth(), async function (req, res) {
+  return res.json({ Authenticated: true, UserId: req.user.id, Role: req.user.role });
+});
+
+/* ================= CHANGE PASSWORD ================= */
+router.put("/change-password", auth(), otpCheckLimiter, async function (req, res) {
+  try {
+    var parsed = z.object({ currentPassword: z.string().min(1).max(72), newPassword: passwordField }).strict().safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ Message: "Validation failed", Errors: parsed.error.issues.map(function (i) { return i.message; }) });
+    }
+    var user = await users.findOne({ _id: new ObjectId(req.user.id) });
+    if (!(await bcrypt.compare(parsed.data.currentPassword, user.password))) {
+      return res.status(401).json({ Message: "Current password is incorrect" });
+    }
+    var hashed = await bcrypt.hash(parsed.data.newPassword, BCRYPT_COST);
+    await users.updateOne({ _id: user._id }, { $set: { password: hashed, passwordChangedAt: new Date(), updatedAt: new Date() } });
+    await refreshTokens.deleteMany({ userId: user._id });
+    res.clearCookie("refreshToken", { path: "/", httpOnly: true, secure: isProd, sameSite: "strict" });
+    return res.json({ Message: "Password changed. Please login again." });
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
 // ==========================================================
 // NOTE: Organizer / Admin APIs were moved to Organizer.js
 // (exhibitor-requests, exhibitor-requests-approve/reject,
