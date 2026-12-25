@@ -591,7 +591,7 @@ router.put(
 );
 
 // Published Expo
-router.put("/publish-expo/:id/", async function (req, res) {
+router.put("/publish-expo/:id", async function (req, res) {
   try {
     var expoId = req.params.id;
 
