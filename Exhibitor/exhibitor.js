@@ -1319,7 +1319,7 @@ router.get("/my-approved-expos", async function (req, res) {
 
 /* ---------- Get withdrawn applications ---------- */
 
-router.get("/my-withdraw/expos", async function (req, res) {
+router.get("/my-withdraw-expos", async function (req, res) {
   try {
     var list = await expoApps.aggregate([
       { $match: { userId: me(req), status: "withdrawn" } },
@@ -1906,7 +1906,7 @@ router.get("/download-pass/:applicationId", async function (req, res) {
 // GET /exhibitor/expos/:expoId/booths/available
 
 router.get(
-  "/expos/:expoId/booths/available",
+  "/expos/available-booths/:expoId",
   async function (req, res) {
     try {
       var expo = await expos.findOne({
@@ -1958,7 +1958,7 @@ router.get(
 /* ---------- My booths ---------- */
 // GET /exhibitor/booths/mine
 
-router.get("/booths/mine", async function (req, res) {
+router.get("/mybooths", async function (req, res) {
   try {
     var list = await booths.aggregate([
       {
@@ -2019,7 +2019,7 @@ router.get("/booths/mine", async function (req, res) {
 // POST /exhibitor/booths/:boothId/select
 
 router.post(
-  "/booths/:boothId/select",
+  "/select-booth/:boothId",
   async function (req, res) {
     try {
       var uid = me(req);
@@ -2149,7 +2149,7 @@ router.post(
 // PUT /exhibitor/booths/:boothId
 
 router.put(
-  "/booths/:boothId",
+  "/update-booth/:boothId",
   validate(boothInfoSchema),
   async function (req, res) {
     try {
@@ -2200,7 +2200,7 @@ router.put(
 // POST /exhibitor/products
 
 router.post(
-  "/products",
+  "/add-products",
   validate(createProductSchema),
   async function (req, res) {
     try {
@@ -2247,7 +2247,7 @@ router.post(
 /* ---------- List products/services ---------- */
 // GET /exhibitor/products
 
-router.get("/products", async function (req, res) {
+router.get("/get-products", async function (req, res) {
   try {
     var list = await products.find({
       userId: me(req)
@@ -2269,7 +2269,7 @@ router.get("/products", async function (req, res) {
 // PUT /exhibitor/products/:productId
 
 router.put(
-  "/products/:productId",
+  "/update-products/:productId",
   validate(updateProductSchema),
   async function (req, res) {
     try {
@@ -2315,7 +2315,7 @@ router.put(
 // DELETE /exhibitor/products/:productId
 
 router.delete(
-  "/products/:productId",
+  "/delete-product/:productId",
   async function (req, res) {
     try {
       var del = await products.deleteOne({
@@ -2362,7 +2362,7 @@ async function isMyBooth(uid, boothId) {
 // POST /exhibitor/staff
 
 router.post(
-  "/staff",
+  "/add-staff",
   validate(createStaffSchema),
   async function (req, res) {
     try {
@@ -2420,7 +2420,7 @@ router.post(
 /* ---------- List staff ---------- */
 // GET /exhibitor/staff
 
-router.get("/staff", async function (req, res) {
+router.get("/get-staff", async function (req, res) {
   try {
     var list = await staff.find({
       userId: me(req)
@@ -2442,7 +2442,7 @@ router.get("/staff", async function (req, res) {
 // PUT /exhibitor/staff/:staffId
 
 router.put(
-  "/staff/:staffId",
+  "/update-staff/:staffId",
   validate(updateStaffSchema),
   async function (req, res) {
     try {
@@ -2502,7 +2502,7 @@ router.put(
 // DELETE /exhibitor/staff/:staffId
 
 router.delete(
-  "/staff/:staffId",
+  "/delete-staff/:staffId",
   async function (req, res) {
     try {
       var del = await staff.deleteOne({
@@ -2621,54 +2621,6 @@ router.get("/messages", async function (req, res) {
   }
 });
 
-/* ---------- Mark message as read ---------- */
-// PATCH /exhibitor/messages/:messageId/read
-
-router.patch(
-  "/messages/:messageId/read",
-  async function (req, res) {
-    try {
-      var m = await messages.findOne(
-        {
-          _id: new ObjectId(req.params.messageId),
-          toUserId: me(req)
-        },
-        {
-          projection: {
-            readAt: 1
-          }
-        }
-      );
-
-      if (!m) {
-        return res.status(404).json({
-          Message: "Message not found"
-        });
-      }
-
-      if (!m.readAt) {
-        await messages.updateOne(
-          {
-            _id: m._id,
-            readAt: null
-          },
-          {
-            $set: {
-              readAt: new Date()
-            }
-          }
-        );
-      }
-
-      return res.json({
-        Message: "Marked as read"
-      });
-
-    } catch (error) {
-      return serverError(res, error);
-    }
-  }
-);
 
 /* ---------- Check messaging permission ---------- */
 
@@ -2724,7 +2676,7 @@ async function canMessage(uid, toId) {
 // POST /exhibitor/messages
 
 router.post(
-  "/messages",
+  "/send-message",
   messageLimiter,
   validate(messageSchema),
   async function (req, res) {
