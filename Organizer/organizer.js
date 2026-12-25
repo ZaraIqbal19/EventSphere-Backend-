@@ -195,6 +195,28 @@ var floorPlanSchema = z.object({
   height: z.number().int().min(10).max(1000),
 }).strict();
 
+var ticketTypeSchema = z.object({
+  id: z.enum(["general-admission", "standard", "vip", "premium"]),
+  name: shortText(1, 60),
+  price: z.number().min(0).max(10000000),
+  capacity: z.number().int().min(1).max(100000),
+  available: z.boolean().optional()
+}).strict();
+var ticketTypesSchema = z.array(ticketTypeSchema).min(1).max(4).refine(function (types) {
+  return new Set(types.map(function (ticket) { return ticket.id; })).size === types.length;
+}, "Ticket type IDs must be unique");
+var ticketFields = {
+  ticketPrice: z.number().min(0).max(10000000).optional(),
+  ticketCapacity: z.number().int().min(1).max(100000).optional(),
+  standardTicketPrice: z.number().min(0).max(10000000).optional(),
+  standardTicketCapacity: z.number().int().min(1).max(100000).optional(),
+  vipTicketPrice: z.number().min(0).max(10000000).optional(),
+  vipTicketCapacity: z.number().int().min(1).max(100000).optional(),
+  premiumTicketPrice: z.number().min(0).max(10000000).optional(),
+  premiumTicketCapacity: z.number().int().min(1).max(100000).optional(),
+  ticketTypes: ticketTypesSchema.optional(),
+  currency: z.literal("PKR").optional()
+};
 var expoBase = z.object({
   title: shortText(3, 120),
   description: longText(2000),
@@ -207,13 +229,14 @@ var expoBase = z.object({
 var datesOk = function (d) { return !d.startDate || !d.endDate || d.endDate > d.startDate; };
 var datesMsg = { message: "endDate must be after startDate", path: ["endDate"] };
 
-var createExpoSchema = expoBase
+var createExpoSchema = expoBase.extend(ticketFields)
   .partial({ description: true, theme: true, floorPlan: true })      // everything else is required
   .strict()
   .refine(datesOk, datesMsg);
 
 var updateExpoSchema = expoBase
   .extend({ status: z.enum(EXPO_STATUSES) })
+  .extend(ticketFields)
   .partial()
   .strict()
   .refine(nonEmpty, { message: "Nothing to update" })
@@ -368,6 +391,17 @@ router.post(
         uploadedImage = await uploadToCloudinary(req.file);
       }
 
+      var configuredTickets = input.ticketTypes || [
+        { id: "general-admission", name: "General", price: input.ticketPrice ?? 1000, capacity: input.ticketCapacity ?? 5000, available: true },
+        { id: "standard", name: "Standard", price: input.standardTicketPrice ?? 2000, capacity: input.standardTicketCapacity ?? 2500, available: true },
+        { id: "vip", name: "VIP", price: input.vipTicketPrice ?? 5000, capacity: input.vipTicketCapacity ?? 500, available: true },
+        { id: "premium", name: "Premium", price: input.premiumTicketPrice ?? 8000, capacity: input.premiumTicketCapacity ?? 250, available: true }
+      ];
+      var ticketById = {};
+      configuredTickets.forEach(function (ticket) {
+        ticketById[ticket.id] = ticket;
+      });
+
       // Prepare Expo Document
       var doc = {
         title: input.title.trim(),
@@ -377,6 +411,18 @@ router.post(
         startDate: new Date(input.startDate),
         endDate: new Date(input.endDate),
         status: "draft",
+        ticketTypes: configuredTickets.map(function (ticket) {
+          return Object.assign({}, ticket, { sold: 0 });
+        }),
+        currency: "PKR",
+        ticketPrice: input.ticketPrice ?? (ticketById["general-admission"] || {}).price ?? 1000,
+        ticketCapacity: input.ticketCapacity ?? (ticketById["general-admission"] || {}).capacity ?? 5000,
+        standardTicketPrice: input.standardTicketPrice ?? (ticketById.standard || {}).price ?? 2000,
+        standardTicketCapacity: input.standardTicketCapacity ?? (ticketById.standard || {}).capacity ?? 2500,
+        vipTicketPrice: input.vipTicketPrice ?? (ticketById.vip || {}).price ?? 5000,
+        vipTicketCapacity: input.vipTicketCapacity ?? (ticketById.vip || {}).capacity ?? 500,
+        premiumTicketPrice: input.premiumTicketPrice ?? (ticketById.premium || {}).price ?? 8000,
+        premiumTicketCapacity: input.premiumTicketCapacity ?? (ticketById.premium || {}).capacity ?? 250,
         createdBy: new ObjectId(req.user.id),
         createdAt: now,
         updatedAt: now
@@ -540,6 +586,38 @@ router.put(
         updatedAt: new Date(),
         updatedBy: new ObjectId(req.user.id)
       });
+      var updateFilter = { _id: cur._id };
+      if (d.ticketTypes) {
+        var existingTypes = Array.isArray(cur.ticketTypes) ? cur.ticketTypes : [];
+        var nextTypeIds = new Set(d.ticketTypes.map(function (ticket) { return ticket.id; }));
+        if (existingTypes.some(function (ticket) {
+          return Number(ticket.sold || 0) > 0 && !nextTypeIds.has(ticket.id);
+        })) {
+          return res.status(409).json({ Message: "Ticket categories with sold tickets cannot be removed." });
+        }
+        var existingById = new Map(existingTypes.map(function (ticket) { return [ticket.id, ticket]; }));
+        set.ticketTypes = d.ticketTypes.map(function (ticket) {
+          var sold = Number((existingById.get(ticket.id) || {}).sold || 0);
+          if (ticket.capacity < sold) return null;
+          return Object.assign({}, ticket, { sold: sold });
+        });
+        if (set.ticketTypes.some(function (ticket) { return ticket === null; })) {
+          return res.status(409).json({ Message: "Ticket capacity cannot be lower than the number of tickets already sold." });
+        }
+        set.currency = "PKR";
+        var byId = new Map(set.ticketTypes.map(function (ticket) { return [ticket.id, ticket]; }));
+        set.ticketPrice = d.ticketPrice ?? (byId.get("general-admission") || {}).price;
+        set.ticketCapacity = d.ticketCapacity ?? (byId.get("general-admission") || {}).capacity;
+        set.standardTicketPrice = d.standardTicketPrice ?? (byId.get("standard") || {}).price;
+        set.standardTicketCapacity = d.standardTicketCapacity ?? (byId.get("standard") || {}).capacity;
+        set.vipTicketPrice = d.vipTicketPrice ?? (byId.get("vip") || {}).price;
+        set.vipTicketCapacity = d.vipTicketCapacity ?? (byId.get("vip") || {}).capacity;
+        set.premiumTicketPrice = d.premiumTicketPrice ?? (byId.get("premium") || {}).price;
+        set.premiumTicketCapacity = d.premiumTicketCapacity ?? (byId.get("premium") || {}).capacity;
+        updateFilter.ticketTypes = Array.isArray(cur.ticketTypes)
+          ? cur.ticketTypes
+          : (cur.ticketTypes === undefined ? { $exists: false } : cur.ticketTypes);
+      }
 
       // Upload new image
       if (req.file) {
@@ -554,11 +632,15 @@ router.put(
       // Update Expo in database
       var updated = unwrap(
         await expos.findOneAndUpdate(
-          { _id: cur._id },
+          updateFilter,
           { $set: set },
           { returnDocument: "after" }
         )
       );
+      if (!updated) {
+        if (uploadedImage) await cloudinary.uploader.destroy(uploadedImage.public_id);
+        return res.status(409).json({ Message: "Ticket inventory changed while saving. Refresh and try again." });
+      }
 
       // Delete old image after successful update
       if (uploadedImage && cur.image && cur.image.publicId) {

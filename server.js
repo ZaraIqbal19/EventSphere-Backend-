@@ -6,6 +6,8 @@ var helmet = require('helmet');
 var cookieParser = require('cookie-parser');
 var cors = require('cors');
 var crypto = require('crypto');
+var rateLimit = require('express-rate-limit');
+var { db: sharedDb, ready: sharedDbReady } = require('./Services/database');
 var { sendSessionReminders } = require('./Services/notify');
 // Lets the chatbot call this server's own APIs without sharing one IP rate limit
 global.internalKey = crypto.randomBytes(32).toString('hex');
@@ -64,6 +66,40 @@ server.use('/attendee', attendeeapis);
 server.use('/communication', communicationapis);
 server.use('/notifications', notificationapis);
 server.use('/chatbot', chatbotapis);
+
+var ticketBookings = sharedDb.collection('ticket_bookings');
+server.get('/tickets/verify/:token', rateLimit({
+    windowMs: 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false
+}), async function (req, res) {
+    try {
+        await sharedDbReady;
+        if (!/^[0-9a-f]{64}$/i.test(req.params.token)) {
+            return res.status(400).json({ Message: 'Invalid ticket token' });
+        }
+        var booking = await ticketBookings.findOne({ 'tickets.verificationToken': req.params.token });
+        if (!booking) return res.json({ valid: false, ticket: null });
+        var ticket = (booking.tickets || []).find(function (entry) {
+            return entry.verificationToken === req.params.token;
+        });
+        if (!ticket) return res.json({ valid: false, ticket: null });
+        return res.json({
+            valid: false,
+            ticket: {
+                eventTitle: booking.eventTitle,
+                ticketId: ticket.ticketId,
+                status: booking.isDemoPayment
+                    ? 'Demo pass — not valid for real-world entry'
+                    : booking.status
+            }
+        });
+    } catch (error) {
+        console.error(error);
+        return res.status(503).json({ Message: 'Ticket verification is unavailable' });
+    }
+});
 
 // Home Route - Check Backend Status
 server.get("/", function (req, res) {

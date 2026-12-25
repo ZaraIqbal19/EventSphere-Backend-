@@ -14,6 +14,7 @@ var express = require("express");
 var rateLimit = require("express-rate-limit");
 var { z } = require("zod");
 var { MongoClient, ObjectId } = require("mongodb");
+var crypto = require("crypto");
 var { auth } = require("../Authentication & Authorization/auth");
 var multer = require("multer");
 var cloudinary = require("cloudinary").v2;
@@ -62,6 +63,8 @@ var messages = db.collection("messages");
 var feedback = db.collection("feedback");
 var expoBoothAllocations = db.collection("expoBoothAllocations"); 
 var supportRequests = db.collection("support_requests");
+var ticketBookings = db.collection("ticket_bookings");
+var demoPayments = db.collection("demo_payments");
 
 var ready = (async function () {
   await mongoserver.connect();
@@ -78,6 +81,16 @@ var ready = (async function () {
   await feedback.createIndex({ createdAt: -1 });
   await supportRequests.createIndex({ status: 1, createdAt: -1 });
   await supportRequests.createIndex({ userId: 1, createdAt: -1 });
+  await ticketBookings.createIndex(
+    { userId: 1, eventId: 1 },
+    { unique: true, partialFilterExpression: { isActive: true } }
+  );
+  await ticketBookings.createIndex({ userId: 1, createdAt: -1 });
+  await ticketBookings.createIndex({ "tickets.verificationToken": 1 }, { unique: true, sparse: true });
+  await ticketBookings.createIndex({ "tickets.ticketId": 1 }, { unique: true, sparse: true });
+  await ticketBookings.createIndex({ bookingReference: 1 }, { unique: true, sparse: true });
+  await demoPayments.createIndex({ bookingId: 1 }, { unique: true });
+  await demoPayments.createIndex({ transactionId: 1 }, { unique: true });
 })();
 ready.catch(function (e) {
   console.error("Attendee DB init failed:", e);
@@ -104,7 +117,7 @@ var messageLimiter = limiter(60, 30);            // sending messages
 var formLimiter = limiter(60, 10);               // feedback and support requests
 
 // Ids in the URL must look like a MongoDB ObjectId, otherwise 400
-["expoId", "sessionId", "boothId", "exhibitorId", "messageId"].forEach(function (name) {
+["expoId", "sessionId", "boothId", "exhibitorId", "messageId", "bookingId"].forEach(function (name) {
   router.param(name, function (req, res, next, val) {
     if (!OID_RE.test(val)) return res.status(400).json({ Message: "Invalid id" });
     next();
@@ -116,6 +129,12 @@ var serverError = function (res, error) {
   console.error(error);
   return res.status(500).json({ Message: "Something went wrong" });
 };
+var requestError = function (status, message) {
+  var error = new Error(message);
+  error.status = status;
+  return error;
+};
+var secureHex = function (bytes) { return crypto.randomBytes(bytes).toString("hex"); };
 var me = function (req) { return new ObjectId(req.user.id); };
 var escapeRegex = function (s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); };   // search text is never used as a regex
 var containsRx = function (s) { return new RegExp(escapeRegex(s), "i"); };
@@ -529,6 +548,316 @@ router.get("/activity-summary", async function (req, res) {
 // ==========================================
 
 /* ================= EXPOS ================= */
+
+var ticketBookingSchema = z.object({
+  eventId: oidField,
+  fullName: shortText(1, 100),
+  email: z.string().trim().email().max(254),
+  phone: z.string().trim().min(7).max(20).regex(/^\+?[0-9\s()\-]{7,20}$/),
+  ticketTypeId: z.string().regex(/^[a-z0-9-]{1,60}$/),
+  quantity: z.number().int().min(1).max(6)
+}).strict();
+var demoPaymentSchema = z.object({
+  method: z.enum(["jazzcash", "easypaisa", "card", "bank-transfer"])
+}).strict();
+var defaultTicketTypes = function (expo) {
+  return [
+    { id: "general-admission", name: "General", price: Number(expo.ticketPrice ?? 1000), capacity: Number(expo.ticketCapacity ?? 5000), available: true, sold: 0 },
+    { id: "standard", name: "Standard", price: Number(expo.standardTicketPrice ?? 2000), capacity: Number(expo.standardTicketCapacity ?? 2500), available: true, sold: 0 },
+    { id: "vip", name: "VIP", price: Number(expo.vipTicketPrice ?? 5000), capacity: Number(expo.vipTicketCapacity ?? 500), available: true, sold: 0 },
+    { id: "premium", name: "Premium", price: Number(expo.premiumTicketPrice ?? 8000), capacity: Number(expo.premiumTicketCapacity ?? 250), available: true, sold: 0 }
+  ];
+};
+async function ensureTicketTypes(expo) {
+  var current = Array.isArray(expo.ticketTypes) ? expo.ticketTypes : [];
+  var configured = current.length ? current : defaultTicketTypes(expo);
+  var normalized = configured.map(function (ticket) {
+    return Object.assign({}, ticket, { sold: Number.isInteger(ticket.sold) && ticket.sold >= 0 ? ticket.sold : 0 });
+  });
+  var changed = !current.length || expo.currency !== "PKR" || normalized.some(function (ticket, index) {
+    return ticket.sold !== current[index].sold;
+  });
+  if (!changed) return Object.assign({}, expo, { ticketTypes: normalized, currency: "PKR" });
+
+  var filter = { _id: expo._id };
+  filter.ticketTypes = current.length ? current : (expo.ticketTypes === undefined ? { $exists: false } : expo.ticketTypes);
+  var update = await expos.updateOne(filter, { $set: { ticketTypes: normalized, currency: "PKR" } });
+  if (update.matchedCount) return Object.assign({}, expo, { ticketTypes: normalized, currency: "PKR" });
+  var latest = await expos.findOne({ _id: expo._id });
+  if (!latest) throw requestError(404, "Expo not found");
+  return ensureTicketTypes(latest);
+}
+var publicTicketBooking = function (booking) {
+  if (!booking) return null;
+  var result = Object.assign({}, booking, {
+    id: String(booking._id),
+    userId: String(booking.userId),
+    eventId: String(booking.eventId),
+    bookedAt: booking.bookedAt || booking.createdAt
+  });
+  delete result._id;
+  if (result.paymentId) result.paymentId = String(result.paymentId);
+  return result;
+};
+var paymentMethodLabels = {
+  jazzcash: "JazzCash (Demo)",
+  easypaisa: "EasyPaisa (Demo)",
+  card: "Debit/Credit Card (Demo)",
+  "bank-transfer": "Bank Transfer (Demo)"
+};
+
+router.get("/ticket-availability/:expoId", withExpo, async function (req, res) {
+  try {
+    var expo = await ensureTicketTypes(req.expo);
+    var types = expo.ticketTypes.map(function (ticket) {
+      return {
+        ticketTypeId: ticket.id,
+        name: ticket.name,
+        price: Number(ticket.price),
+        capacity: Number(ticket.capacity),
+        available: Math.max(0, Number(ticket.capacity) - Number(ticket.sold || 0))
+      };
+    });
+    return res.json({ currency: "PKR", ticketTypes: types });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ Message: error.message });
+    return serverError(res, error);
+  }
+});
+
+router.post("/ticket-bookings", actionLimiter, async function (req, res) {
+  try {
+    var parsed = ticketBookingSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ Message: "Validation failed", Errors: parsed.error.issues.map(function (issue) { return issue.message; }) });
+    }
+    var input = parsed.data;
+    var userId = me(req);
+    var eventId = new ObjectId(input.eventId);
+    var now = new Date();
+    var event = await expos.findOne({ _id: eventId });
+    if (!event) return res.status(404).json({ Message: "Expo not found" });
+    if (event.status !== "published" || !event.endDate || new Date(event.endDate) <= now) {
+      return res.status(409).json({ Message: "This event is not accepting ticket bookings." });
+    }
+    var user = await users.findOne({ _id: userId, role: "Attendee", status: "active" }, { projection: { _id: 1 } });
+    if (!user) return res.status(401).json({ Message: "An active attendee account is required." });
+
+    await ticketBookings.updateMany(
+      { userId: userId, eventId: eventId, isActive: true, status: "Pending Payment", expiresAt: { $lte: now } },
+      { $set: { isActive: false, status: "Expired", paymentStatus: "Expired before payment", updatedAt: now } }
+    );
+    event = await ensureTicketTypes(event);
+    var ticket = event.ticketTypes.find(function (entry) {
+      return entry.id === input.ticketTypeId && entry.available !== false;
+    });
+    if (!ticket) return res.status(400).json({ Message: "Choose an available ticket type." });
+    var available = Number(ticket.capacity) - Number(ticket.sold || 0);
+    if (input.quantity > available) return res.status(409).json({ Message: "There are not enough tickets available." });
+
+    var booking = {
+      userId: userId,
+      eventId: eventId,
+      fullName: input.fullName,
+      email: input.email,
+      phone: input.phone,
+      eventTitle: event.title,
+      eventDate: event.startDate,
+      eventTime: event.startDate ? new Date(event.startDate).toISOString().slice(11, 16) : "",
+      eventLocation: event.location || "",
+      eventImage: event.image && event.image.url || "",
+      ticketTypeId: ticket.id,
+      ticketType: ticket.name,
+      quantity: input.quantity,
+      pricePerTicket: Number(ticket.price),
+      totalAmount: Number(ticket.price) * input.quantity,
+      currency: "PKR",
+      status: "Pending Payment",
+      paymentStatus: "Pending",
+      paymentMethod: "",
+      isDemoPayment: true,
+      tickets: [],
+      isActive: true,
+      createdAt: now,
+      expiresAt: new Date(now.getTime() + 15 * 60 * 1000),
+      updatedAt: now
+    };
+    var inserted = await ticketBookings.insertOne(booking);
+    booking._id = inserted.insertedId;
+    return res.status(201).json({ Booking: publicTicketBooking(booking) });
+  } catch (error) {
+    if (error && error.code === 11000) return res.status(409).json({ Message: "You already have an active booking for this event." });
+    if (error.status) return res.status(error.status).json({ Message: error.message });
+    return serverError(res, error);
+  }
+});
+
+router.get("/ticket-bookings", async function (req, res) {
+  try {
+    var list = await ticketBookings.find({ userId: me(req) }).sort({ createdAt: -1 }).limit(100).toArray();
+    return res.json({ Bookings: list.map(publicTicketBooking) });
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
+
+router.get("/ticket-bookings/:bookingId", async function (req, res) {
+  try {
+    var booking = await ticketBookings.findOne({ _id: new ObjectId(req.params.bookingId), userId: me(req) });
+    if (!booking) return res.status(404).json({ Message: "Booking not found" });
+    return res.json({ Booking: publicTicketBooking(booking) });
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
+
+router.delete("/ticket-bookings/:bookingId", actionLimiter, async function (req, res) {
+  try {
+    var result = await ticketBookings.updateOne(
+      { _id: new ObjectId(req.params.bookingId), userId: me(req), status: "Pending Payment", isActive: true },
+      { $set: { status: "Cancelled", paymentStatus: "Not paid", isActive: false, updatedAt: new Date() } }
+    );
+    if (!result.matchedCount) return res.status(409).json({ Message: "Only an unpaid pending booking can be cancelled." });
+    return res.json({ Message: "Booking cancelled" });
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
+
+router.post("/ticket-bookings/:bookingId/demo-payment", actionLimiter, async function (req, res) {
+  var parsed = demoPaymentSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ Message: "Choose one of the listed demo payment methods." });
+  }
+  var session = mongoserver.startSession();
+  var confirmedBooking = null;
+  try {
+    var expired = await ticketBookings.updateOne(
+      {
+        _id: new ObjectId(req.params.bookingId),
+        userId: me(req),
+        status: "Pending Payment",
+        isActive: true,
+        expiresAt: { $lte: new Date() }
+      },
+      { $set: { isActive: false, status: "Expired", paymentStatus: "Expired before payment", updatedAt: new Date() } }
+    );
+    if (expired.modifiedCount) return res.status(409).json({ Message: "This booking expired. Start a new ticket booking." });
+    await session.withTransaction(async function () {
+      var booking = await ticketBookings.findOne(
+        { _id: new ObjectId(req.params.bookingId), userId: me(req) },
+        { session: session }
+      );
+      if (!booking) throw requestError(404, "Booking not found");
+      if (booking.status === "Confirmed" && booking.tickets && booking.tickets.length) {
+        confirmedBooking = booking;
+        return;
+      }
+      if (booking.status !== "Pending Payment" || !booking.isActive) throw requestError(409, "This booking cannot be paid.");
+      if (booking.expiresAt && booking.expiresAt <= new Date()) throw requestError(409, "This booking expired. Start a new ticket booking.");
+
+      var event = await expos.findOne({ _id: booking.eventId }, { session: session });
+      if (!event || event.status !== "published" || !event.endDate || new Date(event.endDate) <= new Date()) {
+        throw requestError(409, "This event is no longer accepting ticket bookings.");
+      }
+      var type = Array.isArray(event.ticketTypes) && event.ticketTypes.find(function (entry) {
+        return entry.id === booking.ticketTypeId;
+      });
+      if (!type || type.available === false || Number(type.price) !== Number(booking.pricePerTicket)) {
+        throw requestError(409, "Ticket pricing changed. Start a new booking to review the current price.");
+      }
+      var sold = Number(type.sold || 0);
+      if (Number(type.capacity) - sold < Number(booking.quantity)) {
+        throw requestError(409, "Ticket availability changed. No ticket was issued; choose another ticket type.");
+      }
+      var inventory = await expos.updateOne(
+        {
+          _id: event._id,
+          ticketTypes: {
+            $elemMatch: {
+              id: type.id,
+              sold: sold,
+              capacity: { $gte: sold + Number(booking.quantity) },
+              available: { $ne: false }
+            }
+          }
+        },
+        { $inc: { "ticketTypes.$.sold": Number(booking.quantity) } },
+        { session: session }
+      );
+      if (!inventory.modifiedCount) throw requestError(409, "Ticket availability changed. No ticket was issued; choose another ticket type.");
+
+      var transactionId = "ESD-" + secureHex(10).toUpperCase();
+      var usedTicketIds = new Set();
+      var tickets = Array.from({ length: Number(booking.quantity) }, function () {
+        var ticketId;
+        do {
+          ticketId = "ES-" + secureHex(8).toUpperCase();
+        } while (usedTicketIds.has(ticketId));
+        usedTicketIds.add(ticketId);
+        return {
+          ticketId: ticketId,
+          verificationToken: secureHex(32),
+          checkedInAt: null
+        };
+      });
+      var payment = {
+        bookingId: booking._id,
+        userId: booking.userId,
+        eventId: booking.eventId,
+        amount: booking.totalAmount,
+        currency: "PKR",
+        method: parsed.data.method,
+        methodLabel: paymentMethodLabels[parsed.data.method],
+        status: "Paid",
+        transactionId: transactionId,
+        isDemoPayment: true,
+        createdAt: new Date()
+      };
+      var paymentResult = await demoPayments.insertOne(payment, { session: session });
+      var bookingReference = "ESB-" + secureHex(8).toUpperCase();
+      var update = await ticketBookings.updateOne(
+        { _id: booking._id, status: "Pending Payment", isActive: true },
+        {
+          $set: {
+            status: "Confirmed",
+            paymentStatus: "Paid",
+            paymentMethod: payment.methodLabel,
+            paymentMethodId: payment.method,
+            paymentId: paymentResult.insertedId,
+            transactionId: transactionId,
+            paymentVerifiedAt: payment.createdAt,
+            bookingReference: bookingReference,
+            tickets: tickets,
+            ticketId: tickets[0].ticketId,
+            updatedAt: payment.createdAt
+          }
+        },
+        { session: session }
+      );
+      if (!update.modifiedCount) throw requestError(409, "This booking has already changed. Refresh your bookings.");
+      confirmedBooking = Object.assign({}, booking, {
+        status: "Confirmed",
+        paymentStatus: "Paid",
+        paymentMethod: payment.methodLabel,
+        paymentMethodId: payment.method,
+        paymentId: paymentResult.insertedId,
+        transactionId: transactionId,
+        paymentVerifiedAt: payment.createdAt,
+        bookingReference: bookingReference,
+        tickets: tickets,
+        ticketId: tickets[0].ticketId,
+        updatedAt: payment.createdAt
+      });
+    });
+    return res.json({ Booking: publicTicketBooking(confirmedBooking) });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ Message: error.message });
+    return serverError(res, error);
+  } finally {
+    await session.endSession();
+  }
+});
 
 // ---------- List expos (?when=upcoming|past|all&q=text&page=1&limit=20) ----------
 // GET /attendee/expos
