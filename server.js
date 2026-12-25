@@ -32,7 +32,7 @@ server.use(function (req, res, next) {
     next();
 });
 
-
+// CORS Configuration
 
 server.use(cors({
     origin: process.env.CLIENT_URL || "https://event-sphere-front-end.vercel.app" || "http://localhost:3000",
