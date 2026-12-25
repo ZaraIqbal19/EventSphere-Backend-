@@ -864,33 +864,34 @@ router.auth = auth;
 // API Name : Register
 // Purpose  : Creates a pending account and sends a verification OTP to the email.
 // Role     : Public (no token required)
+
 router.post(
   "/register",
   registerLimiter,
   validate(registerSchema),
   async function (req, res) {
-
     try {
-
       var input = req.body;
 
+      // Check Existing User
       var existingUser = await users.findOne({
-        email: input.email,
+        email: input.email
       });
 
       if (existingUser) {
         return res.status(409).json({
-          Message: "Email already registered",
+          Message: "Email already registered"
         });
       }
 
+      // Hash Password
       var hashedpassword = await bcrypt.hash(
         input.password,
         BCRYPT_COST
       );
 
+      // Create User
       var doc = {
-
         name: input.name,
         email: input.email,
         password: hashedpassword,
@@ -908,9 +909,13 @@ router.post(
         termsAccepted: true,
         termsAcceptedAt: new Date(),
 
+        // Welcome Wallet Balance
+        walletBalance: 10000,
+        walletCurrency: "PKR",
+
         failedAttempts: 0,
         lockUntil: null,
-        createdAt: new Date(),
+        createdAt: new Date()
       };
 
       if (input.role === "Exhibitor") {
@@ -921,10 +926,10 @@ router.post(
 
       doc._id = result.insertedId;
 
+      // Send Verification OTP
       var emailSent = await sendOtp(doc, "verify");
 
       return res.status(201).json({
-
         Message: emailSent
           ? "Registered successfully. OTP sent to your email. Verify it to activate your account."
           : "Registered successfully, but the OTP email could not be sent. Please try the resend OTP API after a short wait.",
@@ -932,10 +937,14 @@ router.post(
         Status: "pending",
         RequestedRole: input.role,
         EmailSent: emailSent,
+
+        Wallet: {
+          Balance: 10000,
+          Currency: "PKR"
+        }
       });
 
     } catch (error) {
-
       if (
         error &&
         error.code === 11000 &&
@@ -943,7 +952,7 @@ router.post(
         error.keyPattern.email
       ) {
         return res.status(409).json({
-          Message: "Email already registered",
+          Message: "Email already registered"
         });
       }
 
@@ -951,6 +960,7 @@ router.post(
     }
   }
 );
+
 
 /* ================= VERIFY OTP ================= */
 
