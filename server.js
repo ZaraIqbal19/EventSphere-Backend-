@@ -35,7 +35,7 @@ server.use(function (req, res, next) {
 
 
 server.use(cors({
-    origin: process.env.CLIENT_URL || "https://event-sphere-front-end.vercel.app",
+    origin: process.env.CLIENT_URL || "https://event-sphere-front-end.vercel.app" || "http://localhost:3000",
     credentials: true
 }));
 
