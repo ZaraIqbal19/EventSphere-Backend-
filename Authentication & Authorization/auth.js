@@ -26,7 +26,7 @@ var router = express.Router();
 
 /* ================= CONFIG ================= */
 
-var ACCESS_TTL = "5m";
+var ACCESS_TTL = "1h";
 var REFRESH_DAYS = 7;
 var MAX_ATTEMPTS = 5;
 var LOCK_MINUTES = 15;
