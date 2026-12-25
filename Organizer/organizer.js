@@ -153,7 +153,7 @@ var serverError = function (res, error) {
 var unwrap = function (r) { return r && (r.value !== undefined ? r.value : r); };   // driver version safe
 
 
-// copy of an object without undefined values (so a PATCH never writes "undefined")
+// copy of an object without undefined values (so a put never writes "undefined")
 function defined(obj) {
   var out = {};
   Object.keys(obj).forEach(function (k) { if (obj[k] !== undefined) out[k] = obj[k]; });
@@ -2429,11 +2429,11 @@ router.get("/expos/:id/booths", withExpo, async function (req, res) {
 });
 
 // ---------- Edit booth details / position ----------
-// PATCH /organizer/expos/:id/booths/:boothId
+// put /organizer/expos/:id/booths/:boothId
 // API Name : Update Booth
 // Purpose  : Edits booth details or position (re-checks floor-plan fit and overlap).
 // Role     : Organizer / Admin (Bearer token)
-router.patch("/expos/:id/booths/:boothId", validate(updateBoothSchema), withExpo, async function (req, res) {
+router.put("/expos/:id/booths/:boothId", validate(updateBoothSchema), withExpo, async function (req, res) {
   try {
     var d = defined(req.body);
     var boothId = new ObjectId(req.params.boothId);
@@ -2613,12 +2613,8 @@ async function checkSessionRules(expo, s, excludeId) {
   return null;
 }
 
-// ---------- Create session ----------
-// POST /organizer/expos/:id/sessions
-// API Name : Create Session
 // Purpose  : Adds a session to the expo schedule (checks room / speaker clashes and expo dates).
-// Role     : Organizer / Admin (Bearer token)
-router.post("/expos/:id/sessions", validate(createSessionSchema), withExpo, async function (req, res) {
+router.post("/expo-session/:id", validate(createSessionSchema), withExpo, async function (req, res) {
   try {
     var input = req.body;
     var problem = await checkSessionRules(req.expo, input, null);
@@ -2637,23 +2633,23 @@ router.post("/expos/:id/sessions", validate(createSessionSchema), withExpo, asyn
       startTime: input.startTime,
       endTime: input.endTime,
       capacity: input.capacity === undefined ? null : input.capacity,
+      sessionType: input.sessionType || "session",
+      status: input.status || "scheduled",
       createdAt: now,
       updatedAt: now,
     };
     var r = await sessions.insertOne(doc);
     doc._id = r.insertedId;
+    await notify(await expoAudience(req.expo._id), "schedule_updated", "Schedule updated", "\"" + doc.title + "\" was added to " + req.expo.title + ".", { expoId: req.expo._id, sessionId: doc._id });
+    broadcast("schedule_updated", { expoId: req.expo._id, sessionId: doc._id });
     return res.status(201).json({ Message: "Session created", Session: doc });
   } catch (error) {
     return serverError(res, error);
   }
 });
 
-// ---------- List sessions of an expo (schedule, in time order) ----------
-// GET /organizer/expos/:id/sessions
-// API Name : List Sessions
 // Purpose  : Returns the expo schedule in time order.
-// Role     : Organizer / Admin (Bearer token)
-router.get("/expos/:id/sessions", withExpo, async function (req, res) {
+router.get("/get-expo-sessions/:id", withExpo, async function (req, res) {
   try {
     var list = await sessions.find({ expoId: req.expo._id }).sort({ startTime: 1 }).limit(1000).toArray();
     return res.json({ Sessions: list });
@@ -2662,12 +2658,9 @@ router.get("/expos/:id/sessions", withExpo, async function (req, res) {
   }
 });
 
-// ---------- One session ----------
-// GET /organizer/expos/:id/sessions/:sessionId
-// API Name : Get Session
-// Purpose  : Returns one session.
-// Role     : Organizer / Admin (Bearer token)
-router.get("/expos/:id/sessions/:sessionId", withExpo, async function (req, res) {
+// Purpose  : Get one session.
+
+router.get("/get-single-expo-session/:id/:sessionId", withExpo, async function (req, res) {
   try {
     var s = await sessions.findOne({ _id: new ObjectId(req.params.sessionId), expoId: req.expo._id });
     if (!s) return res.status(404).json({ Message: "Session not found" });
@@ -2677,12 +2670,8 @@ router.get("/expos/:id/sessions/:sessionId", withExpo, async function (req, res)
   }
 });
 
-// ---------- Edit session (time, room, speaker, topic ...) ----------
-// PATCH /organizer/expos/:id/sessions/:sessionId
-// API Name : Update Session
 // Purpose  : Edits a session (time, room, speaker, topic, capacity) with clash checks.
-// Role     : Organizer / Admin (Bearer token)
-router.patch("/expos/:id/sessions/:sessionId", validate(updateSessionSchema), withExpo, async function (req, res) {
+router.put("/update-expo-session/:id/:sessionId", validate(updateSessionSchema), withExpo, async function (req, res) {
   try {
     var d = defined(req.body);
     var sessionId = new ObjectId(req.params.sessionId);
@@ -2715,12 +2704,8 @@ router.patch("/expos/:id/sessions/:sessionId", validate(updateSessionSchema), wi
   }
 });
 
-// ---------- Delete session ----------
-// DELETE /organizer/expos/:id/sessions/:sessionId
-// API Name : Delete Session
 // Purpose  : Deletes a session together with its registrations and bookmarks.
-// Role     : Organizer / Admin (Bearer token)
-router.delete("/expos/:id/sessions/:sessionId", withExpo, async function (req, res) {
+router.delete("/delete-expo-session/:id/:sessionId", withExpo, async function (req, res) {
   try {
     var sessionId = new ObjectId(req.params.sessionId);
     var gone = unwrap(await sessions.findOneAndDelete({ _id: sessionId, expoId: req.expo._id }));
@@ -2735,14 +2720,8 @@ router.delete("/expos/:id/sessions/:sessionId", withExpo, async function (req, r
 // ==========================================
 // EXPO ANALYTICS APIs
 // ==========================================
-
-/* ================= ANALYTICS ================= */
-// Poll this endpoint every few seconds from the dashboard for "real-time" numbers.
-// GET /organizer/expos/:id/analytics
-// API Name : Expo Analytics
 // Purpose  : Booth, engagement, session-popularity and booth-traffic numbers for one expo.
-// Role     : Organizer / Admin (Bearer token)
-router.get("/expos/:id/analytics", withExpo, async function (req, res) {
+router.get("/expo-analytics/:id", withExpo, async function (req, res) {
   try {
     var expoId = req.expo._id;
     var perSession = function (col) {
@@ -4805,35 +4784,12 @@ router.get("/inbox", async function (req, res) {
   }
 });
 
-// ---------- Mark one message as read ----------
-// PATCH /organizer/inbox/:messageId/read
-// API Name : Mark Message As Read
-// Purpose  : Marks one inbox message as read.
-// Role     : Organizer / Admin (Bearer token)
-router.patch("/inbox/:messageId/read", async function (req, res) {
-  try {
-    var me = new ObjectId(req.user.id);
-    var m = await messages.findOne(
-      { _id: new ObjectId(req.params.messageId), toUserId: { $in: [me, null] } },
-      { projection: { readAt: 1 } }
-    );
-    if (!m) return res.status(404).json({ Message: "Message not found" });
-    if (!m.readAt) await messages.updateOne({ _id: m._id, readAt: null }, { $set: { readAt: new Date() } });
-    return res.json({ Message: "Marked as read" });
-  } catch (error) {
-    return serverError(res, error);
-  }
-});
-
 // ==========================================
 // FEEDBACK APIs
 // ==========================================
 
-/* ================= FEEDBACK (tracker 43) ================= */
-// GET /organizer/feedback
-// API Name : List Feedback
 // Purpose  : Feedback sent by Attendees and Exhibitors (?role=&page=&limit=).
-// Role     : Organizer / Admin (Bearer token)
+
 router.get("/feedback", async function (req, res) {
   try {
     var q = parseQuery(feedbackQuerySchema, req, res);
@@ -4866,13 +4822,7 @@ router.get("/feedback", async function (req, res) {
 // SUPPORT REQUEST APIs
 // ==========================================
 
-/* ================= SUPPORT REQUESTS (tracker 44, 45) ================= */
-
-// ---------- List support requests (?status=open) ----------
-// GET /organizer/support-requests
-// API Name : List Support Requests
 // Purpose  : Support requests from users (?status=&page=&limit=).
-// Role     : Organizer / Admin (Bearer token)
 router.get("/support-requests", async function (req, res) {
   try {
     var q = parseQuery(supportQuerySchema, req, res);
@@ -4901,12 +4851,8 @@ router.get("/support-requests", async function (req, res) {
   }
 });
 
-// ---------- Change status: open / in_progress / resolved ----------
-// PATCH /organizer/support-requests/:supportId/status
-// API Name : Update Support Request Status
 // Purpose  : Sets a support request to open / in_progress / resolved.
-// Role     : Organizer / Admin (Bearer token)
-router.patch("/support-requests/:supportId/status", validate(supportStatusSchema), async function (req, res) {
+router.put("/support-request-status/:supportId", validate(supportStatusSchema), async function (req, res) {
   try {
     var now = new Date();
     var doc = unwrap(await supportRequests.findOneAndUpdate(
@@ -4934,189 +4880,6 @@ router.patch("/support-requests/:supportId/status", validate(supportStatusSchema
 // These routes were in auth.js. Their code is unchanged; the role check is now done
 // once for the whole router by router.use(auth("Organizer", "Admin")) at the top.
 
-// Admin: list Exhibitor requests.
-
-
-// GET /organizer/exhibitor-requests
-// API Name : List Exhibitor Requests (moved from auth.js)
-// Purpose  : Lists Exhibitor requests (?status=pending|approved|rejected). Older equivalent of GET /exhibitor-applications.
-// Role     : Organizer / Admin (Bearer token)
-router.get(
-  "/exhibitor-requests",
-  async function (req, res) {
-
-    try {
-
-      var allowed = [
-        "pending",
-        "approved",
-        "rejected",
-      ];
-
-      var filter =
-        allowed.indexOf(req.query.status) !== -1
-          ? { status: req.query.status }
-          : {};
-
-      var list = await exhibitorReqs
-        .find(filter)
-        .sort({ createdAt: -1 })
-        .limit(100)
-        .toArray();
-
-      return res.json(list);
-
-    } catch (error) {
-      return serverError(res, error);
-    }
-  }
-);
-
-
-// Admin: approve or reject Exhibitor request.
-
-async function reviewRequest(req, res, newStatus) {
-
-  try {
-
-    if (!ObjectId.isValid(req.params.id)) {
-      return res.status(400).json({
-        Message: "Invalid id",
-      });
-    }
-
-    var result = await exhibitorReqs.findOneAndUpdate(
-      {
-        _id: new ObjectId(req.params.id),
-        status: "pending",
-      },
-      {
-        $set: {
-          status: newStatus,
-          reviewedBy: new ObjectId(req.user.id),
-          reviewedAt: new Date(),
-        },
-      },
-      {
-        returnDocument: "after",
-      }
-    );
-
-    var doc =
-      result && result.value !== undefined
-        ? result.value
-        : result;
-
-    if (!doc) {
-      return res.status(404).json({
-        Message: "Pending request not found",
-      });
-    }
-
-    if (newStatus === "approved") {
-
-      await users.updateOne(
-        { _id: doc.userId },
-        {
-          $set: {
-            role: "Exhibitor",
-          },
-        }
-      );
-    }
-
-    var user = await users.findOne({
-      _id: doc.userId,
-    });
-
-    if (user) {
-
-      await safeEmail(
-        user.email,
-        "Exhibitor Request " + newStatus,
-        "Your exhibitor request has been " + newStatus + "."
-      );
-    }
-
-    return res.json({
-      Message: "Request " + newStatus,
-    });
-
-  } catch (error) {
-    return serverError(res, error);
-  }
-}
-
-//Role Approved as an Exhibitor
-// PUT /organizer/exhibitor-requests-approve/:id
-// API Name : Approve Exhibitor Request (moved from auth.js)
-// Purpose  : Approves a pending request and sets the user's role to Exhibitor. Older equivalent of PATCH /exhibitor-applications/:requestId/approve.
-// Role     : Organizer / Admin (Bearer token)
-router.put(
-  "/exhibitor-requests-approve/:id",
-  function (req, res) {
-    return reviewRequest(req, res, "approved");
-  }
-);
-
-// Role Rejected as an Exhibitor 
-// PUT /organizer/exhibitor-requests-reject/:id
-// API Name : Reject Exhibitor Request (moved from auth.js)
-// Purpose  : Rejects a pending request. Older equivalent of PATCH /exhibitor-applications/:requestId/reject.
-// Role     : Organizer / Admin (Bearer token)
-router.put(
-  "/exhibitor-requests-reject/:id",
-  function (req, res) {
-    return reviewRequest(req, res, "rejected");
-  }
-);
-
-// Role Changed of Any Exhibitor
-
-// PUT /organizer/exhibitors-role-change/:id
-// API Name : Remove Exhibitor Role (moved from auth.js)
-// Purpose  : Changes an Exhibitor's role back to Attendee.
-// Role     : Organizer / Admin (Bearer token)
-router.put(
-  "/exhibitors-role-change/:id",
-  async function (req, res) {
-    try {
-
-      if (!ObjectId.isValid(req.params.id)) {
-        return res.status(400).json({
-          message: "Invalid user ID"
-        });
-      }
-
-      var result = await users.updateOne(
-        {
-          _id: new ObjectId(req.params.id),
-          role: "Exhibitor"
-        },
-        {
-          $set: {
-            role: "Attendee"
-          }
-        }
-      );
-
-      if (result.matchedCount === 0) {
-        return res.status(404).json({
-          message: "Exhibitor not found"
-        });
-      }
-
-      return res.json({
-        message: "Exhibitor role removed successfully",
-        newRole: "Attendee"
-      });
-
-    } catch (error) {
-      return serverError(res, error);
-    }
-  }
-);
-
 
 /* ================= ADMIN ROUTES ================= */
 
@@ -5133,18 +4896,6 @@ router.get(
   }
 );
 
-// GET /organizer/admin
-// API Name : Admin Check (moved from auth.js)
-// Purpose  : Placeholder that returns a static message.
-// Role     : Organizer / Admin (Bearer token)
-router.get(
-  "/admin",
-  function (req, res) {
-    return res.json({
-      Message: "Admin",
-    });
-  }
-);
 
 // Block or unblock users.
 
@@ -5218,97 +4969,148 @@ async function setBlocked(req, res, block) {
   }
 }
 
-// PATCH /organizer/users/:id/block
-// API Name : Block User (moved from auth.js)
-// Purpose  : Blocks an active non-Admin user and deletes their refresh tokens.
-// Role     : Organizer / Admin (Bearer token)
-router.patch(
-  "/users/:id/block",
-  function (req, res) {
-    return setBlocked(req, res, true);
+// ---------- GET ATTENDEE ANALYTICS ----------
+// API Name : Get Attendee Analytics
+// Purpose  : Returns overall attendee and registration statistics.
+// Role     : Organizer / Admin
+
+router.get("/attendee-analytics", async function (req, res) {
+  try {
+    var [
+      totalAttendees,
+      totalRegistrations,
+      uniqueRegistered,
+      totalSessionRegistrations
+    ] = await Promise.all([
+      users.countDocuments({ role: "Attendee" }),
+
+      registrations.countDocuments({ sessionId: null }),
+
+      registrations.distinct("userId", { sessionId: null }),
+
+      registrations.countDocuments({ sessionId: { $ne: null } })
+    ]);
+
+    return res.json({
+      TotalAttendees: totalAttendees,
+      TotalExpoRegistrations: totalRegistrations,
+      UniqueRegisteredAttendees: uniqueRegistered.length,
+      TotalSessionRegistrations: totalSessionRegistrations
+    });
+
+  } catch (error) {
+    return serverError(res, error);
   }
-);
+});
 
-// PATCH /organizer/users/:id/unblock
-// API Name : Unblock User (moved from auth.js)
-// Purpose  : Sets a blocked user back to active.
-// Role     : Organizer / Admin (Bearer token)
-router.patch(
-  "/users/:id/unblock",
-  function (req, res) {
-    return setBlocked(req, res, false);
+// ---------- GET BOOTH ANALYTICS ----------
+// API Name : Get Booth Analytics
+// Purpose  : Returns overall booth allocation statistics.
+// Role     : Organizer / Admin
+
+router.get("/booth-analytics", async function (req, res) {
+  try {
+    var [
+      totalBooths,
+      allocatedBooths,
+      availableBooths,
+      totalExpos
+    ] = await Promise.all([
+      booths.countDocuments(),
+
+      booths.countDocuments({
+        exhibitorId: { $ne: null }
+      }),
+
+      booths.countDocuments({
+        $or: [
+          { exhibitorId: null },
+          { exhibitorId: { $exists: false } }
+        ]
+      }),
+
+      expos.countDocuments()
+    ]);
+
+    return res.json({
+      TotalExpos: totalExpos,
+      TotalBooths: totalBooths,
+      AllocatedBooths: allocatedBooths,
+      AvailableBooths: availableBooths
+    });
+
+  } catch (error) {
+    return serverError(res, error);
   }
-);
+});
 
-// Admin: delete user.
+// ---------- GET SESSION ANALYTICS ----------
+// API Name : Get Session Analytics
+// Purpose  : Returns overall session and booking statistics.
+// Role     : Organizer / Admin
 
-// DELETE /organizer/delete/:id
-// API Name : Delete User (moved from auth.js)
-// Purpose  : Deletes a user and their refresh tokens, OTPs and Exhibitor requests.
-// Role     : Organizer / Admin (Bearer token)
-router.delete(
-  "/delete/:id",
-  async function (req, res) {
+router.get("/session-analytics", async function (req, res) {
+  try {
+    var [
+      totalSessions,
+      totalBookings,
+      uniqueAttendees,
+      sessionDetails
+    ] = await Promise.all([
+      sessions.countDocuments(),
 
-    try {
+      registrations.countDocuments({
+        sessionId: { $ne: null }
+      }),
 
-      if (!ObjectId.isValid(req.params.id)) {
-        return res.status(400).json({
-          Message: "Invalid id",
-        });
-      }
+      registrations.distinct("userId", {
+        sessionId: { $ne: null }
+      }),
 
-      if (req.params.id === req.user.id) {
-        return res.status(400).json({
-          Message: "You cannot delete yourself",
-        });
-      }
-
-      var result = await users.findOneAndDelete(
+      sessions.aggregate([
         {
-          _id: new ObjectId(req.params.id),
+          $lookup: {
+            from: "registrations",
+            localField: "_id",
+            foreignField: "sessionId",
+            as: "bookings"
+          }
         },
         {
-          projection: {
-            email: 1,
-            role: 1,
-          },
-        }
-      );
+          $project: {
+            title: 1,
+            capacity: 1,
+            startTime: 1,
+            endTime: 1,
+            TotalBookings: { $size: "$bookings" },
+            AvailableSeats: {
+              $max: [
+                0,
+                {
+                  $subtract: [
+                    { $ifNull: ["$capacity", 0] },
+                    { $size: "$bookings" }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        { $sort: { TotalBookings: -1 } }
+      ]).toArray()
+    ]);
 
-      var deleted =
-        result && result.value !== undefined
-          ? result.value
-          : result;
+    return res.json({
+      TotalSessions: totalSessions,
+      TotalSessionBookings: totalBookings,
+      UniqueAttendees: uniqueAttendees.length,
+      SessionDetails: sessionDetails
+    });
 
-      if (!deleted) {
-        return res.status(404).json({
-          Message: "No User Found",
-        });
-      }
-
-      await refreshTokens.deleteMany({
-        userId: deleted._id,
-      });
-
-      await otps.deleteMany({
-        email: deleted.email,
-      });
-
-      await exhibitorReqs.deleteMany({
-        userId: deleted._id,
-      });
-
-      return res.json({
-        Message: "Deleted",
-      });
-
-    } catch (error) {
-      return serverError(res, error);
-    }
+  } catch (error) {
+    return serverError(res, error);
   }
-);
-
+});
 
 module.exports = router;
 

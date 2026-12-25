@@ -1041,4 +1041,86 @@ router.get("/get-messages", async function (req, res) {
   }
 });
 
+// ---------- SUBMIT FEEDBACK ----------
+// POST /attendee/feedback
+// API Name : Submit Feedback
+// Purpose  : Allows an attendee to submit feedback for an expo.
+// Role     : Attendee (Bearer token)
+
+router.post("/submit-feedback", async function (req, res) {
+  try {
+    var uid = new ObjectId(req.user.id);
+
+    var { expoId, rating, comment } = req.body;
+
+    if (!ObjectId.isValid(expoId)) {
+      return res.status(400).json({
+        Message: "Invalid Expo ID"
+      });
+    }
+
+    if (
+      !Number.isInteger(rating) ||
+      rating < 1 ||
+      rating > 5
+    ) {
+      return res.status(400).json({
+        Message: "Rating must be between 1 and 5"
+      });
+    }
+
+    if (
+      typeof comment !== "string" ||
+      !comment.trim()
+    ) {
+      return res.status(400).json({
+        Message: "Feedback comment is required"
+      });
+    }
+
+    if (comment.trim().length > 1000) {
+      return res.status(400).json({
+        Message: "Feedback cannot exceed 1000 characters"
+      });
+    }
+
+    var expo = await expos.findOne({
+      _id: new ObjectId(expoId),
+      status: "completed"
+    });
+
+    if (!expo) {
+      return res.status(404).json({
+        Message: "Completed expo not found"
+      });
+    }
+
+    var existing = await feedbacks.findOne({
+      userId: uid,
+      expoId: new ObjectId(expoId)
+    });
+
+    if (existing) {
+      return res.status(409).json({
+        Message: "Feedback already submitted"
+      });
+    }
+
+    await feedbacks.insertOne({
+      userId: uid,
+      expoId: new ObjectId(expoId),
+      rating: rating,
+      comment: comment.trim(),
+      createdAt: new Date()
+    });
+
+    return res.status(201).json({
+      Message: "Feedback submitted successfully"
+    });
+
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
+
 module.exports = router;
