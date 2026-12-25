@@ -1,25 +1,40 @@
-
 require('dotenv').config();
-
 var express = require('express');
 var server = express();
-
 // Import Middleware Packages
 var helmet = require('helmet');
 var cookieParser = require('cookie-parser');
 var cors = require('cors');
-
+var crypto = require('crypto');
+var { sendSessionReminders } = require('./Services/notify');
+// Lets the chatbot call this server's own APIs without sharing one IP rate limit
+global.internalKey = crypto.randomBytes(32).toString('hex');
 // Import API Routes
 var authapis = require('./Authentication & Authorization/auth');
 var organizerapis = require('./Organizer/organizer');
 var exhibitorapis = require('./Exhibitor/exhibitor');
 var attendeeapis = require('./Attendee/attendee');
+var communicationapis = require('./Communication/communication');
+var notificationapis = require('./Notifications/notifications');
+var chatbotapis = require('./Chatbot/chatbot');
 
 // General Middleware
 server.use(express.json({ limit: "100kb" }));
+server.use(function (req, res, next) {
+    if (req.body === undefined) req.body = {};
+    next();
+});
+server.use(function (req, res, next) {
+    var started = Date.now();
+    res.on("finish", function () {
+        console.log(`${new Date().toISOString()} ${req.method} ${req.originalUrl.split("?")[0]} ${res.statusCode} ${Date.now() - started}ms`);
+    });
+    next();
+});
+
 
 server.use(cors({
-    origin: process.env.CLIENT_URL || "https://event-sphere-backend-mauve.vercel.app",
+    origin: process.env.CLIENT_URL || "https://event-sphere-front-end.vercel.app/",
     credentials: true
 }));
 
@@ -39,6 +54,11 @@ server.use('/exhibitor', exhibitorapis);
 
 // Attendee Routes
 server.use('/attendee', attendeeapis);
+
+// Shared Routes (all roles)
+server.use('/communication', communicationapis);
+server.use('/notifications', notificationapis);
+server.use('/chatbot', chatbotapis);
 
 // Home Route - Check Backend Status
 server.get("/", function (req, res) {
