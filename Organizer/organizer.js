@@ -1055,27 +1055,32 @@ router.post(
         });
       }
 
-      // Validate Price
-      var price = input.price === undefined ? 0 : input.price;
-
+      // Validate Notes
       if (
-        typeof price !== "number" ||
-        !Number.isFinite(price) ||
-        price < 0
+        input.notes !== undefined &&
+        (typeof input.notes !== "string" || input.notes.length > 500)
       ) {
         return res.status(400).json({
-          Message: "Price must be a valid non-negative number"
+          Message: "Notes must be a string with maximum 500 characters"
         });
       }
 
-      // Check Floor Exists
+      // Check Floor Ownership
       var floor = await floors.findOne({
-        _id: new ObjectId(floorId)
+        _id: new ObjectId(floorId),
+        createdBy: new ObjectId(req.user.id)
       });
 
       if (!floor) {
         return res.status(404).json({
-          Message: "Floor not found"
+          Message: "Floor not found or you do not own this floor"
+        });
+      }
+
+      // Check Floor Status
+      if (floor.status && floor.status !== "active") {
+        return res.status(400).json({
+          Message: "Cannot create booth on an inactive floor"
         });
       }
 
@@ -1113,8 +1118,8 @@ router.post(
         floorId: floor._id,
         boothNumber: boothNumber,
         size: input.size.trim(),
-        price: price,
-        notes: input.notes || "",
+        notes: input.notes ? input.notes.trim() : "",
+        status: "available",
         exhibitorId: null,
         companyName: null,
         createdBy: new ObjectId(req.user.id),
@@ -1151,6 +1156,7 @@ router.post(
     }
   }
 );
+
 
 
 router.post(
