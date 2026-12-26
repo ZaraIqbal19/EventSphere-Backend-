@@ -88,6 +88,39 @@ function uploadExpoImage(req, res, next) {
   });
 }
 
+function normalizeExpoMultipart(req, res, next) {
+  if (!req.is || !req.is("multipart/form-data")) return next();
+
+  var numericFields = [
+    "ticketPrice", "ticketCapacity", "standardTicketPrice",
+    "standardTicketCapacity", "vipTicketPrice", "vipTicketCapacity",
+    "premiumTicketPrice", "premiumTicketCapacity"
+  ];
+  numericFields.forEach(function (field) {
+    if (req.body[field] !== undefined && req.body[field] !== "") {
+      req.body[field] = Number(req.body[field]);
+    }
+  });
+
+  if (typeof req.body.ticketTypes === "string") {
+    try {
+      req.body.ticketTypes = JSON.parse(req.body.ticketTypes);
+      req.body.ticketTypes = req.body.ticketTypes.map(function (ticket) {
+        ticket.price = Number(ticket.price);
+        ticket.capacity = Number(ticket.capacity);
+        if (typeof ticket.available === "string") {
+          ticket.available = ticket.available === "true";
+        }
+        return ticket;
+      });
+    } catch (error) {
+      return res.status(400).json({ Message: "Invalid ticketTypes payload" });
+    }
+  }
+
+  next();
+}
+
 // Upload image to Cloudinary
 function uploadToCloudinary(file) {
   return new Promise(function (resolve, reject) {
@@ -372,6 +405,7 @@ router.get("/dashboard/summary", async function (req, res) {
 router.post(
   "/create-expos",
   uploadExpoImage,
+  normalizeExpoMultipart,
   validate(createExpoSchema),
   async function (req, res) {
     var uploadedImage = null;
@@ -522,6 +556,7 @@ router.get("/expo/:id", withExpo, async function (req, res) {
 router.put(
   "/update-expo/:id",
   uploadExpoImage,
+  normalizeExpoMultipart,
 
   // Validate request body
   function (req, res, next) {
