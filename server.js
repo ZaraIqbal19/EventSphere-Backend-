@@ -84,6 +84,7 @@ server.get('/public/expos', rateLimit({
             .limit(50)
             .project({
                 title: 1,
+                status: 1,
                 theme: 1,
                 location: 1,
                 description: 1,
@@ -99,6 +100,7 @@ server.get('/public/expos', rateLimit({
                 return {
                     _id: expo._id,
                     title: expo.title,
+                    status: expo.status,
                     theme: expo.theme,
                     location: expo.location,
                     description: expo.description,
