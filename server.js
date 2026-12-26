@@ -67,6 +67,53 @@ server.use('/communication', communicationapis);
 server.use('/notifications', notificationapis);
 server.use('/chatbot', chatbotapis);
 
+var publicExpos = sharedDb.collection('expos');
+server.get('/public/expos', rateLimit({
+    windowMs: 60 * 1000,
+    max: 60,
+    standardHeaders: true,
+    legacyHeaders: false
+}), async function (req, res) {
+    try {
+        await sharedDbReady;
+        var expos = await publicExpos.find({
+            status: 'published',
+            endDate: { $gte: new Date() }
+        })
+            .sort({ startDate: 1 })
+            .limit(50)
+            .project({
+                title: 1,
+                theme: 1,
+                location: 1,
+                description: 1,
+                startDate: 1,
+                endDate: 1,
+                'image.url': 1
+            })
+            .toArray();
+
+        return res.json({
+            Total: expos.length,
+            Expos: expos.map(function (expo) {
+                return {
+                    _id: expo._id,
+                    title: expo.title,
+                    theme: expo.theme,
+                    location: expo.location,
+                    description: expo.description,
+                    startDate: expo.startDate,
+                    endDate: expo.endDate,
+                    imageUrl: expo.image && expo.image.url
+                };
+            })
+        });
+    } catch (error) {
+        console.error(error);
+        return res.status(503).json({ Message: 'Public events are unavailable' });
+    }
+});
+
 var ticketBookings = sharedDb.collection('ticket_bookings');
 server.get('/tickets/verify/:token', rateLimit({
     windowMs: 60 * 1000,
