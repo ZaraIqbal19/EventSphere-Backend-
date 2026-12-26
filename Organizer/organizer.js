@@ -172,7 +172,7 @@ router.use(rateLimit({
 router.use(auth("Organizer", "Admin"));         // every route below is Organizer / Admin only
 
 // Ids in the URL must look like a MongoDB ObjectId, otherwise 400 (stops bad input early)
-["id", "boothId", "sessionId", "exhibitorId", "requestId", "messageId", "supportId", "applicationId", "docId"].forEach(function (name) {
+["id", "userId", "boothId", "sessionId", "exhibitorId", "requestId", "messageId", "supportId", "applicationId", "docId"].forEach(function (name) {
   router.param(name, function (req, res, next, val) {
     if (!OID_RE.test(val)) return res.status(400).json({ Message: "Invalid id" });
     next();
@@ -3003,6 +3003,52 @@ var safeEmail = function (to, subject, body) {
    ATTENDEE MANAGEMENT APIs
    All routes are protected by Organizer/Admin authentication
 ============================================================ */
+
+// Update a user's wallet balance.
+router.put("/update-wallet/:userId", async function (req, res) {
+  try {
+    var walletBalance = req.body && req.body.walletBalance;
+
+    if (typeof walletBalance !== "number" || !Number.isFinite(walletBalance) || walletBalance < 0) {
+      return res.status(400).json({
+        Message: "walletBalance must be a finite number of 0 or more"
+      });
+    }
+
+    if (!ObjectId.isValid(req.params.userId)) {
+      return res.status(400).json({ Message: "Invalid userId" });
+    }
+
+    var result = await users.updateOne(
+      { _id: new ObjectId(req.params.userId) },
+      {
+        $set: {
+          walletBalance: walletBalance,
+          updatedAt: new Date()
+        }
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ Message: "User not found" });
+    }
+
+    var updatedUser = await users.findOne(
+      { _id: new ObjectId(req.params.userId) },
+      { projection: { password: 0, passwordHash: 0 } }
+    );
+
+    return res.status(200).json({
+      Message: "Wallet balance updated successfully",
+      Data: {
+        userId: String(updatedUser._id),
+        walletBalance: updatedUser.walletBalance
+      }
+    });
+  } catch (error) {
+    return serverError(res, error);
+  }
+});
 
 // Get All Pending Attendees
 router.get("/pending-attendees", async function (req, res) {
