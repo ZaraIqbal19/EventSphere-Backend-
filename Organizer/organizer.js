@@ -41,6 +41,7 @@ var db = mongoserver.db(process.env.DATABASE_NAME || "EventSphereManagement");
 var users = db.collection("users");
 var exhibitorReqs = db.collection("exhibitor_requests");
 var expos = db.collection("expos");
+var ticketBookings = db.collection("ticket_bookings");
 var floors = db.collection("floors");
 var booths = db.collection("booths");
 var expoBoothAllocations = db.collection("expo_booth_allocations");
@@ -3011,6 +3012,73 @@ router.get("/attendees", async function (req, res) {
             Message: "Attendees fetched successfully",
             Total: data.length,
             Data: data
+        });
+    } catch (error) {
+        return serverError(res, error);
+    }
+});
+
+// List ticket bookings for the organizer attendee dashboard.
+router.get("/ticket-bookings", async function (req, res) {
+    try {
+        var q = parseQuery(z.object(Object.assign({}, pageFields)), req, res);
+        if (!q) return;
+        var filter = {};
+        if (String(req.user.role || "").toLowerCase() !== "admin") {
+            if (!ObjectId.isValid(req.user.id)) {
+                return res.status(401).json({ Message: "Unauthorized or invalid organizer" });
+            }
+            var ownedExpoIds = await expos.distinct("_id", {
+                createdBy: new ObjectId(req.user.id)
+            });
+            filter.eventId = { $in: ownedExpoIds };
+        }
+        var total = await ticketBookings.countDocuments(filter);
+        var list = await ticketBookings.aggregate([
+            { $match: filter },
+            { $sort: { createdAt: -1, _id: -1 } },
+            { $skip: (q.page - 1) * q.limit },
+            { $limit: q.limit },
+            {
+                $project: {
+                    _id: 1,
+                    eventId: 1,
+                    fullName: 1,
+                    email: 1,
+                    eventTitle: 1,
+                    eventDate: 1,
+                    eventTime: 1,
+                    eventLocation: 1,
+                    ticketTypeId: 1,
+                    ticketType: 1,
+                    quantity: 1,
+                    totalAmount: 1,
+                    currency: 1,
+                    status: 1,
+                    paymentStatus: 1,
+                    paymentMethod: 1,
+                    isDemoPayment: 1,
+                    bookingReference: 1,
+                    bookedAt: { $ifNull: ["$bookedAt", "$createdAt"] },
+                    tickets: {
+                        $map: {
+                            input: { $ifNull: ["$tickets", []] },
+                            as: "ticket",
+                            in: {
+                                ticketId: "$$ticket.ticketId",
+                                checkedInAt: "$$ticket.checkedInAt"
+                            }
+                        }
+                    }
+                }
+            }
+        ]).toArray();
+
+        return res.status(200).json({
+            Page: q.page,
+            Limit: q.limit,
+            Total: total,
+            Bookings: list
         });
     } catch (error) {
         return serverError(res, error);
